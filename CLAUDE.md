@@ -32,6 +32,13 @@ another computer. **Update it whenever a feature, decision or known issue change
 
 The app has only been run on Windows 11.
 
+## Publishing a new version
+
+Raise `version` in `Cargo.toml`, commit and push, then push a matching tag (`v0.2.0`) **on its own**.
+`.github/workflows/release.yml` tests and builds the app on GitHub and publishes `Oscilator.exe`; it
+takes about 6 minutes. The README link always points to the latest release. The first tag was pushed
+together with the workflow file, and GitHub did not start a build until it was pushed again.
+
 ## Code map
 
 | File | Responsibility |
@@ -65,17 +72,21 @@ Common changes:
 
 - 6 channels with on/off, solo, volume, instrument and waveform. Keys: Space = play/stop,
   1-6 = channels.
-- Waveforms: Sine, Square, Saw, Triangle, Organ, Bell, Pluck. 14 instrument presets.
+- Waveforms: Sine, Square, Saw, Triangle, Organ, Bell, Pluck. 18 instrument presets,
+  four of them drums.
 - Base note by slider, +/- buttons or list. "Stay in key" snaps to one of 7 scales in any key.
 - Steps: click an empty one to add a note, click a note for the tone list, drag to change pitch,
-  right-click to remove.
+  right-click to remove. Ctrl+click, Shift+click or "Select all" selects several in one channel;
+  picking a tone, dragging, joining or removing then applies to all of them. Esc deselects.
 - Rhythm presets, evenly spread hits, swing, tap tempo, random melody.
 - Held tones: "Join same notes", "Join with next note" on a step, or "Continuous tone".
 - WAV export (48 kHz, 16-bit, mono) of the selected channels, 1-64 bars, last notes ring out.
 
 ## Decisions worth knowing
 
-- **Plucked instruments and Bell sounds fade even when held,** and are struck again at the start of
+- **Drum, Snare and HiHat waveforms have no buttons;** they are chosen as instruments, to keep the
+  channel row short.
+- **Plucked instruments, drums and Bell sounds fade even when held,** and are struck again at the start of
   each bar. Otherwise a held one would go silent for good.
 - **"Join same notes" does not join across the bar line** unless all 16 steps are the same note.
 - **Changing rhythm, hits or melody clears joins,** so old joins don't reappear unexpectedly.
@@ -88,8 +99,10 @@ Common changes:
 
 - `cargo build --release` failed on the first computer (2026-12-21) with "Access is denied": the
   `cpal` build script's `.exe` vanished right after it was built. The antivirus on that
-  computer is the suspected cause, not confirmed. Not retried since. Don't try to get
+  computer is the suspected cause, not confirmed. Not retried since; releases are
+  built on GitHub instead. Don't try to get
   around the antivirus; the user or their administrator has to allow it. `cargo run` works.
+- The published `.exe` is not signed, so Windows may warn about an unknown publisher.
 - Songs cannot be saved or loaded; everything is lost when the app closes.
 - The file name window of the WAV export has not been tested automatically.
 - Switching a held "Continuous tone" to a plucked instrument is silent until the next bar starts.
@@ -106,13 +119,14 @@ All on 2026-12-21:
 4. **Review:** fixed held-down keys toggling repeatedly; made the engine faster (from about 105x to
    140-200x real time with all channels sounding) with the same sound; removed duplicate code and
    linter warnings; wrote this file.
-5. **Published** on GitHub; added `README.md` (for visitors; keep it in step with the features).
+5. **Published** on GitHub; added `README.md` (for visitors; keep it in step with the features)
+   and release v0.1.0.
+6. **Drums and selecting several steps** (release v0.2.0). Channel 4 now starts as a kick drum.
 
 ## Ideas for next
 
 Suggestions, not requested by the user yet:
 
 - Save and load songs.
-- Drum sounds.
 - Patterns longer than one bar.
 - One WAV file per channel in a single export.

@@ -1,6 +1,6 @@
 //! Turns a `Song` into samples. Knows nothing about the GUI or the sound card.
 
-use crate::music::{SCALES, freq_to_midi, midi_to_freq};
+use crate::music::{SCALES, freq_to_midi, midi_to_freq, next_random};
 use crate::sound::{PRESETS, PluckedString, Sound, Waveform};
 use std::f32::consts::TAU;
 
@@ -10,6 +10,9 @@ pub const MIN_FREQ: f32 = 30.0;
 pub const MAX_FREQ: f32 = 4000.0;
 
 const VIBRATO_HZ: f32 = 5.5;
+/// How far above its note a drum starts, and how long the drop takes in seconds.
+const DRUM_DROP: f32 = 3.0;
+const DRUM_DROP_TIME: f32 = 0.08;
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Step {
@@ -116,7 +119,7 @@ impl Default for Song {
                 channel(true, "Guitar", 220.0, 0.6,
                     &[(0, 0), (2, 2), (4, 3), (7, 1), (10, 4), (12, 3), (14, 2)]),
                 channel(false, "Trumpet", 440.0, 0.4, &[(2, 0), (6, 0), (10, 2), (14, 1)]),
-                channel(false, "Organ", 220.0, 0.4, &[(0, 0), (4, 0), (8, 0), (12, 0)]),
+                channel(false, "Kick drum", 55.0, 0.9, &[(0, 0), (4, 0), (8, 0), (12, 0)]),
                 channel(false, "Music box", 880.0, 0.4, &[(0, 0), (6, 3), (12, 2)]),
                 channel(false, "Violin", 329.63, 0.4, &[(0, 0), (8, 1)]),
             ],
@@ -148,6 +151,10 @@ struct Voice {
     step: Option<usize>,
     filter: [f32; 2],
     string: PluckedString,
+    /// Remaining pitch drop of a drum hit, from 1 down to 0.
+    drop: f32,
+    random: u32,
+    last_noise: f32,
 }
 
 pub struct Engine {
@@ -158,6 +165,7 @@ pub struct Engine {
     audible: [bool; CHANNELS],
     rates: [Rates; CHANNELS],
     glide: f32,
+    drum_drop: f32,
     voices: [Voice; CHANNELS],
     /// Position in the bar, in steps [0, STEPS).
     position: f64,
@@ -174,6 +182,7 @@ impl Engine {
             audible: [false; CHANNELS],
             rates: [Rates::default(); CHANNELS],
             glide: ease(0.02, sample_rate),
+            drum_drop: ease(DRUM_DROP_TIME, sample_rate),
             voices: std::array::from_fn(|_| Voice {
                 phase: 0.0,
                 freq: 0.0,
@@ -183,6 +192,9 @@ impl Engine {
                 step: None,
                 filter: [0.0; 2],
                 string: PluckedString::new(),
+                drop: 0.0,
+                random: 0x2545_F491,
+                last_noise: 0.0,
             }),
             position: 0.0,
             master: song.master,
@@ -256,6 +268,7 @@ impl Engine {
             let s = &c.sound;
             let rates = &self.rates[ch];
             let plucked = s.waveform == Waveform::Pluck;
+            let drum = s.waveform.is_drum();
             let gate = self.song.playing
                 && self.audible[ch]
                 && (c.hold || (c.steps[step].on && (progress < s.length || c.joined(step))));
@@ -270,7 +283,7 @@ impl Engine {
                     }
                 };
                 voice.step = Some(step);
-                if voice.env < 0.001 || (new_note && plucked) {
+                if voice.env < 0.001 || (new_note && (plucked || drum)) {
                     voice.freq = target;
                 } else {
                     voice.freq += (target - voice.freq) * glide;
@@ -279,6 +292,9 @@ impl Engine {
                     voice.attacking = true;
                     if plucked {
                         voice.string.pluck(sr / voice.freq, s.tone);
+                    }
+                    if drum {
+                        (voice.drop, voice.phase) = (1.0, 0.0);
                     }
                 }
                 if voice.attacking {
@@ -302,14 +318,23 @@ impl Engine {
             voice.volume += (c.volume - voice.volume) * glide;
 
             // Full vibrato is about half a semitone each way.
-            let freq = voice.freq * (1.0 + 0.03 * s.vibrato * vibrato);
+            let mut freq = voice.freq * (1.0 + 0.03 * s.vibrato * vibrato);
+            let mut noise = 0.0;
+            if drum {
+                freq *= 1.0 + DRUM_DROP * voice.drop;
+                voice.drop -= voice.drop * self.drum_drop;
+                // The difference of neighbouring random values keeps only the bright part.
+                let white = next_random(&mut voice.random) as f32 / u32::MAX as f32 * 2.0 - 1.0;
+                noise = 0.5 * (white - voice.last_noise);
+                voice.last_noise = white;
+            }
             let dt = freq / sr;
             let sample = if plucked {
                 // Fades by 60 dB (ln 1000 = 6.9078) over `decay` seconds.
                 let loss = (-6.9078 / (freq * s.decay)).exp();
                 voice.string.next(sr / freq, loss)
             } else {
-                let raw = s.waveform.sample(voice.phase, dt, voice.env);
+                let raw = s.waveform.sample(voice.phase, dt, voice.env, noise);
                 if s.tone < 1.0 {
                     // The filter opens with the envelope: louder is brighter, as on real instruments.
                     // It never closes all the way, since that would drag the pitch flat.
@@ -394,11 +419,15 @@ mod tests {
             for freq in [55.0, 220.0, 880.0] {
                 let out = render(one_channel(sound, freq), 0.6);
                 assert!(out.iter().all(|s| s.is_finite()));
-                let expected = SR / freq;
-                let found = period(&out[4800..24000], expected);
-                // 0.3% is 5 cents, about the smallest difference people hear; vibrato adds its own.
-                let tolerance = 0.125 + expected * (0.003 + 0.03 * sound.vibrato);
-                assert!((found - expected).abs() <= tolerance, "{name} {freq}: {found}");
+                let noisy = matches!(sound.waveform, Waveform::Snare | Waveform::HiHat);
+                if !noisy {
+                    let expected = SR / freq;
+                    let found = period(&out[4800..24000], expected);
+                    // 0.3% is 5 cents, about the smallest difference people hear; vibrato adds
+                    // its own.
+                    let tolerance = 0.125 + expected * (0.003 + 0.03 * sound.vibrato);
+                    assert!((found - expected).abs() <= tolerance, "{name} {freq}: {found}");
+                }
                 let loud = &out[..19200];
                 let rms = (loud.iter().map(|s| s * s).sum::<f32>() / loud.len() as f32).sqrt();
                 println!("{name:15} {freq:5} rms {rms:.3}");
@@ -498,6 +527,20 @@ mod tests {
         }
         std::hint::black_box(sum);
         println!("{:.0}x real time", 60.0 / start.elapsed().as_secs_f32());
+    }
+
+    #[test]
+    fn drums_drop_in_pitch_and_die_away() {
+        for (name, sound) in PRESETS.into_iter().filter(|(_, s)| s.waveform.is_drum()) {
+            let out = render(one_channel(sound, 110.0), 1.2);
+            let peak = |s: &[f32]| s.iter().fold(0f32, |m, s| m.max(s.abs()));
+            assert!(peak(&out[..4800]) > 0.15, "{name}");
+            assert!(peak(&out[48000..]) < 0.01, "{name}");
+            if sound.waveform == Waveform::Drum {
+                let crossings = |s: &[f32]| s.windows(2).filter(|w| w[0] * w[1] < 0.0).count();
+                assert!(crossings(&out[..2400]) > crossings(&out[9600..12000]), "{name}");
+            }
+        }
     }
 
     #[test]

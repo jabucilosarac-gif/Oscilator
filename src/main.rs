@@ -62,6 +62,49 @@ enum Export {
     Failed(String),
 }
 
+/// Steps marked with Ctrl+click or Shift+click, to be changed together. All in one channel.
+#[derive(Default)]
+struct Selection {
+    channel: usize,
+    steps: [bool; STEPS],
+    /// Where a Shift+click range starts.
+    anchor: usize,
+}
+
+impl Selection {
+    fn contains(&self, ch: usize, i: usize) -> bool {
+        self.channel == ch && self.steps[i]
+    }
+
+    fn count(&self, ch: usize) -> usize {
+        (0..STEPS).filter(|i| self.contains(ch, *i)).count()
+    }
+
+    fn clear(&mut self) {
+        self.steps = [false; STEPS];
+    }
+
+    fn click(&mut self, ch: usize, i: usize, range: bool) {
+        if self.count(ch) == 0 {
+            (self.channel, self.anchor) = (ch, i);
+            self.clear();
+        }
+        if range {
+            self.steps[self.anchor.min(i)..=self.anchor.max(i)].fill(true);
+        } else {
+            self.steps[i] = !self.steps[i];
+            self.anchor = i;
+        }
+    }
+}
+
+/// A change picked from a step's menu.
+enum Edit {
+    Tone(i32),
+    Remove,
+    Join(bool),
+}
+
 struct App {
     song: Song,
     shared: Arc<Shared>,
@@ -69,6 +112,7 @@ struct App {
     taps: Vec<Instant>,
     /// Pixels dragged since the last note change while dragging a step.
     drag: f32,
+    selection: Selection,
     random: u32,
     export_bars: u32,
     /// Channels ticked for export; `None` follows whatever is playing.
@@ -90,6 +134,7 @@ impl App {
             stream: None,
             taps: Vec::new(),
             drag: 0.0,
+            selection: Selection::default(),
             random: seed | 1,
             export_bars: 4,
             export_channels: None,
@@ -251,8 +296,8 @@ impl App {
             }
         });
         ui.weak(
-            "Steps: click an empty one to add a note, click a note to choose its tone, \
-             drag up/down to change it, right-click to remove it",
+            "Steps: click = add a note or choose its tone, drag = change it, right-click = remove, \
+             Ctrl/Shift+click = select several",
         );
         let error = self.shared.error.lock().unwrap().clone();
         if let Some(error) = error {
@@ -350,6 +395,20 @@ impl App {
                     self.song.channels[ch].steps[i].degree = (next_random(&mut self.random) % 8) as i32;
                 }
             }
+            ui.separator();
+            let count = self.selection.count(ch);
+            if count == 0 {
+                if ui.button("Select all").clicked() {
+                    self.selection = Selection { channel: ch, steps: [true; STEPS], anchor: 0 };
+                }
+            } else {
+                let mut edit = None;
+                ui.menu_button(format!("Set note ({count})…"), |ui| edit = self.step_menu(ui, ch, None));
+                self.apply(ch, None, edit);
+                if ui.button("Deselect").on_hover_text("Key: Esc").clicked() {
+                    self.selection.clear();
+                }
+            }
         });
 
         if !self.song.channels[ch].hold {
@@ -445,6 +504,85 @@ impl App {
         });
     }
 
+    /// The steps an action applies to: one step, or for `None` all the selected ones.
+    fn targets(&self, ch: usize, single: Option<usize>) -> Vec<usize> {
+        match single {
+            Some(i) => vec![i],
+            None => (0..STEPS).filter(|i| self.selection.contains(ch, *i)).collect(),
+        }
+    }
+
+    /// The targets that "Join" affects. In a selection, notes join only to each other.
+    fn joinable(&self, ch: usize, single: Option<usize>) -> Vec<usize> {
+        let steps = &self.song.channels[ch].steps;
+        let mut targets = self.targets(ch, single);
+        targets.retain(|&i| {
+            let next = (i + 1) % STEPS;
+            let allowed = single.is_some() || (next > i && self.selection.contains(ch, next));
+            allowed && steps[i].on && steps[next].on
+        });
+        targets
+    }
+
+    fn step_menu(&self, ui: &mut egui::Ui, ch: usize, single: Option<usize>) -> Option<Edit> {
+        let steps = &self.song.channels[ch].steps;
+        let targets = self.targets(ch, single);
+        let joinable = self.joinable(ch, single);
+        let first = steps[*targets.first()?].degree;
+        let current = targets.iter().all(|i| steps[*i].degree == first).then_some(first);
+        let mut edit = None;
+
+        ui.set_min_width(90.0);
+        let (remove, join) = if single.is_some() {
+            ("Remove note", "Join with next note")
+        } else {
+            ("Remove selected notes", "Join selected notes")
+        };
+        if ui.button(remove).clicked() {
+            edit = Some(Edit::Remove);
+        }
+        ui.add_enabled_ui(!joinable.is_empty(), |ui| {
+            let mut joined = !joinable.is_empty() && joinable.iter().all(|i| steps[*i].join);
+            let checkbox = ui
+                .checkbox(&mut joined, join)
+                .on_hover_text("Hold without a break into the next step")
+                .on_disabled_hover_text("Needs notes on neighbouring steps");
+            if checkbox.changed() {
+                edit = Some(Edit::Join(joined));
+            }
+        });
+        ui.separator();
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for degree in (-MAX_DEGREE..=MAX_DEGREE).rev() {
+                let name = note_name(self.song.freq(ch, degree));
+                let item = ui.selectable_label(current == Some(degree), name);
+                if degree == current.unwrap_or(0) && ui.is_sizing_pass() {
+                    item.scroll_to_me(Some(egui::Align::Center));
+                }
+                if item.clicked() {
+                    edit = Some(Edit::Tone(degree));
+                }
+            }
+        });
+        edit
+    }
+
+    fn apply(&mut self, ch: usize, single: Option<usize>, edit: Option<Edit>) {
+        let Some(edit) = edit else { return };
+        let targets = match edit {
+            Edit::Join(_) => self.joinable(ch, single),
+            _ => self.targets(ch, single),
+        };
+        for i in targets {
+            let step = &mut self.song.channels[ch].steps[i];
+            match edit {
+                Edit::Tone(degree) => (step.on, step.degree) = (true, degree),
+                Edit::Remove => (step.on, step.join) = (false, false),
+                Edit::Join(join) => step.join = join,
+            }
+        }
+    }
+
     fn steps(&mut self, ui: &mut egui::Ui, ch: usize) {
         let playhead = self.song.playing.then(|| self.shared.step.load(Ordering::Relaxed));
         let audible = self.song.audible(ch);
@@ -460,59 +598,49 @@ impl App {
                 }
                 let (rect, response) =
                     ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click_and_drag());
-                let names = |song: &Song, degree| note_name(song.freq(ch, degree));
-
+                let selected = self.selection.contains(ch, i);
+                // A selected step stands for the whole selection.
+                let single = (!selected).then_some(i);
                 let mut toggle_list = None;
-                let step = &mut self.song.channels[ch].steps[i];
                 if response.clicked() {
-                    if step.on {
-                        toggle_list = Some(SetOpenCommand::Toggle);
+                    let modifiers = ui.input(|input| input.modifiers);
+                    if modifiers.command || modifiers.shift {
+                        self.selection.click(ch, i, modifiers.shift);
                     } else {
-                        step.on = true;
+                        let step = &mut self.song.channels[ch].steps[i];
+                        if selected || step.on {
+                            toggle_list = Some(SetOpenCommand::Toggle);
+                        } else {
+                            step.on = true;
+                        }
+                        if !selected {
+                            self.selection.clear();
+                        }
                     }
                 }
                 if response.secondary_clicked() {
-                    (step.on, step.join) = (false, false);
+                    self.apply(ch, single, Some(Edit::Remove));
                     toggle_list = Some(SetOpenCommand::Bool(false));
                 }
                 if response.drag_started_by(egui::PointerButton::Primary) {
                     self.drag = 0.0;
-                    step.on = true;
+                    self.song.channels[ch].steps[i].on = true;
                 }
                 if response.dragged_by(egui::PointerButton::Primary) {
                     self.drag -= response.drag_delta().y;
                     let moved = (self.drag / 10.0).trunc();
                     self.drag -= moved * 10.0;
-                    step.degree = (step.degree + moved as i32).clamp(-MAX_DEGREE, MAX_DEGREE);
-                }
-
-                let mut picked = *step;
-                let next_on = self.song.channels[ch].steps[(i + 1) % STEPS].on;
-                Popup::menu(&response).open_memory(toggle_list).show(|ui| {
-                    ui.set_min_width(90.0);
-                    if ui.button("Remove note").clicked() {
-                        (picked.on, picked.join) = (false, false);
+                    for target in self.targets(ch, single) {
+                        let degree = &mut self.song.channels[ch].steps[target].degree;
+                        *degree = (*degree + moved as i32).clamp(-MAX_DEGREE, MAX_DEGREE);
                     }
-                    ui.add_enabled_ui(next_on, |ui| {
-                        ui.checkbox(&mut picked.join, "Join with next note")
-                            .on_hover_text("Hold this note without a break into the next step")
-                            .on_disabled_hover_text("Add a note to the next step first");
-                    });
-                    ui.separator();
-                    egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
-                        for degree in (-MAX_DEGREE..=MAX_DEGREE).rev() {
-                            let selected = degree == picked.degree;
-                            let item = ui.selectable_label(selected, names(&self.song, degree));
-                            if selected && ui.is_sizing_pass() {
-                                item.scroll_to_me(Some(egui::Align::Center));
-                            }
-                            if item.clicked() {
-                                picked.degree = degree;
-                            }
-                        }
-                    });
-                });
-                self.song.channels[ch].steps[i] = picked;
+                }
+                let mut edit = None;
+                Popup::menu(&response)
+                    .open_memory(toggle_list)
+                    .show(|ui| edit = self.step_menu(ui, ch, single));
+                self.apply(ch, single, edit);
+                let picked = self.song.channels[ch].steps[i];
 
                 let fill = match (picked.on, audible) {
                     (true, true) => COLORS[ch],
@@ -539,11 +667,15 @@ impl App {
                     egui::Stroke::NONE
                 };
                 painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+                if self.selection.contains(ch, i) {
+                    let stroke = egui::Stroke::new(2.0, Color32::YELLOW);
+                    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Outside);
+                }
                 if picked.on {
                     painter.text(
                         rect.center(),
                         egui::Align2::CENTER_CENTER,
-                        names(&self.song, picked.degree),
+                        note_name(self.song.freq(ch, picked.degree)),
                         egui::FontId::proportional(13.0),
                         if audible { Color32::BLACK } else { Color32::LIGHT_GRAY },
                     );
@@ -559,6 +691,10 @@ impl App {
         // While a number is being typed into a field, the keys belong to that field.
         if ui.ctx().text_edit_focused() {
             return;
+        }
+        // An open menu uses Esc to close itself.
+        if !Popup::is_any_open(ui.ctx()) && ui.input(|input| input.key_pressed(Key::Escape)) {
+            self.selection.clear();
         }
         ui.input_mut(|input| {
             // Handled keys are removed, so Space doesn't also press a focused button.
@@ -678,11 +814,15 @@ mod tests {
         }
 
         fn click_at(&mut self, pos: Pos2, button: PointerButton) {
-            self.frame(vec![Event::PointerMoved(pos)]);
+            self.click_with(pos, button, egui::Modifiers::NONE);
+        }
+
+        fn click_with(&mut self, pos: Pos2, button: PointerButton, modifiers: egui::Modifiers) {
+            self.frame(vec![Event::ModifiersChanged(modifiers), Event::PointerMoved(pos)]);
             for pressed in [true, false] {
-                let modifiers = egui::Modifiers::NONE;
                 self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers }]);
             }
+            self.frame(vec![Event::ModifiersChanged(egui::Modifiers::NONE)]);
             self.settle();
         }
 
@@ -723,6 +863,37 @@ mod tests {
         gui.click_at(step, PointerButton::Primary);
         gui.click("Remove note");
         assert!(!gui.app.song.channels[0].steps[6].on);
+    }
+
+    #[test]
+    fn several_steps_can_be_changed_together() {
+        const PRIMARY: PointerButton = PointerButton::Primary;
+        let mut gui = Gui::new();
+        // The bass has notes on steps 7 (D2) and 12 (E2); steps 8-11 lie between them.
+        let (from, to) = (gui.find("D2"), gui.find("E2"));
+        gui.click_with(from, PRIMARY, egui::Modifiers::COMMAND);
+        gui.click_with(to, PRIMARY, egui::Modifiers::SHIFT);
+        assert_eq!(gui.app.targets(0, None), [6, 7, 8, 9, 10, 11]);
+        gui.click_with(to, PRIMARY, egui::Modifiers::COMMAND);
+        assert_eq!(gui.app.targets(0, None), [6, 7, 8, 9, 10]);
+
+        // A plain click on a selected step opens the list for all of them.
+        gui.click_at(from, PRIMARY);
+        gui.click("G2");
+        let steps = gui.app.song.channels[0].steps;
+        assert!(steps[6..=10].iter().all(|s| s.on && s.degree == 4));
+        assert_eq!((steps[11].on, steps[11].degree), (true, 3), "not selected, so unchanged");
+
+        // The selection stays, and its notes join to each other but not to step 12.
+        gui.click("Set note (5)…");
+        gui.click("Join selected notes");
+        let joined: Vec<_> = (0..STEPS).filter(|i| gui.app.song.channels[0].joined(*i)).collect();
+        assert_eq!(joined, [6, 7, 8, 9]);
+
+        gui.click_at(from, PointerButton::Secondary);
+        assert!(gui.app.song.channels[0].steps[6..=10].iter().all(|s| !s.on));
+        gui.click("Deselect");
+        assert_eq!(gui.app.selection.count(0), 0);
     }
 
     #[test]

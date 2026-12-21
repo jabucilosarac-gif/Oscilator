@@ -9,8 +9,8 @@ instrument, play together, and you can change everything while they do.
 
 - **Six channels** with on/off, solo and volume
 - **Waveforms:** sine, square, saw, triangle, organ, bell and plucked string
-- **14 synthesized instruments,** including guitar, bass, trumpet, violin, flute, organ and
-  electric piano
+- **18 synthesized instruments,** including guitar, bass, trumpet, violin, flute, organ,
+  electric piano and drums
 - **Stays in key:** notes snap to the key and scale you choose
 - **Easy rhythms:** 16 steps per channel, ready-made patterns, evenly spread hits, swing and
   tap tempo
@@ -47,6 +47,8 @@ The first build takes a few minutes. The app has only been tested on Windows 11.
 | Click a note | Choose its tone from a list, or join it to the next note |
 | Drag a note up or down | Change its tone |
 | Right-click a note | Remove it |
+| Ctrl+click or Shift+click steps | Select several, to change them together |
+| Esc | Clear the selection |
 
 Open **Sound settings** under a channel to shape its attack, decay, sustain, release, tone,
 vibrato and note length.

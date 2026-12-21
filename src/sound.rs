@@ -15,9 +15,16 @@ pub enum Waveform {
     Bell,
     /// A simulated plucked string; the engine generates it in `PluckedString`.
     Pluck,
+    /// A drum skin: a tone that starts high and drops quickly to its note.
+    Drum,
+    /// A drum skin with rattling noise on top.
+    Snare,
+    /// Bright noise without a pitch.
+    HiHat,
 }
 
 impl Waveform {
+    /// The waveforms with a button of their own; drums are chosen as instruments.
     pub const ALL: [(Waveform, &'static str); 7] = [
         (Waveform::Sine, "Sine"),
         (Waveform::Square, "Square"),
@@ -28,8 +35,13 @@ impl Waveform {
         (Waveform::Pluck, "Pluck"),
     ];
 
-    /// `phase` is in [0, 1), `dt` is the phase increment per sample, `env` the note's envelope.
-    pub fn sample(self, phase: f32, dt: f32, env: f32) -> f32 {
+    pub fn is_drum(self) -> bool {
+        matches!(self, Waveform::Drum | Waveform::Snare | Waveform::HiHat)
+    }
+
+    /// `phase` is in [0, 1), `dt` is the phase increment per sample, `env` the note's envelope
+    /// and `noise` a random value in -1..1, needed only by drums.
+    pub fn sample(self, phase: f32, dt: f32, env: f32, noise: f32) -> f32 {
         let sine = |harmonic: f32| {
             // Harmonics above the Nyquist limit would fold back as wrong notes.
             if harmonic * dt < 0.5 { (phase * harmonic * TAU).sin() } else { 0.0 }
@@ -49,6 +61,9 @@ impl Waveform {
             }
             Waveform::Bell => (phase * TAU + 1.2 * env * env * sine(7.0)).sin(),
             Waveform::Pluck => 0.0,
+            Waveform::Drum => sine(1.0),
+            Waveform::Snare => 0.5 * sine(1.0) + 0.6 * noise,
+            Waveform::HiHat => 0.8 * noise,
         }
     }
 }
@@ -92,7 +107,7 @@ impl Sound {
 }
 
 #[rustfmt::skip]
-pub const PRESETS: [(&str, Sound); 14] = {
+pub const PRESETS: [(&str, Sound); 18] = {
     use Waveform::*;
     #[allow(clippy::too_many_arguments)] // it only keeps the table below readable
     const fn s(
@@ -116,6 +131,10 @@ pub const PRESETS: [(&str, Sound); 14] = {
         ("Synth bass",     s(Saw,      0.01, 0.4, 0.7, 0.08, 0.4,  0.0, 0.8)),
         ("Synth lead",     s(Square,   0.01, 0.2, 0.7, 0.15, 0.7,  0.2, 0.8)),
         ("Soft pad",       s(Triangle, 0.4,  0.5, 1.0, 1.5,  0.3,  0.2, 1.0)),
+        ("Kick drum",      s(Drum,     0.01, 0.4, 0.0, 0.3,  1.0,  0.0, 1.0)),
+        ("Tom",            s(Drum,     0.01, 0.7, 0.0, 0.5,  1.0,  0.0, 1.0)),
+        ("Snare drum",     s(Snare,    0.01, 0.25, 0.0, 0.2, 1.0,  0.0, 1.0)),
+        ("Hi-hat",         s(HiHat,    0.01, 0.12, 0.0, 0.1, 1.0,  0.0, 1.0)),
         ("Plain tone",     s(Sine,     0.01, 0.1, 1.0, 0.1,  1.0,  0.0, 0.6)),
     ]
 };
