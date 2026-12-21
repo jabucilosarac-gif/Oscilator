@@ -146,7 +146,7 @@ All on 2026-12-21:
    and release v0.1.0.
 6. **Drums and selecting several steps** (release v0.2.0). Channel 4 now starts as a kick drum.
 7. **Adding and removing channels, the piano keyboard, and live recording**
-   (not released yet).
+   (release v0.3.0).
 8. **Second review:** silent voices are skipped (two channels: from 141x to about 315x real time) and a
    change recalculates only the channels it affects (a key press: from 12 to 1 microsecond). The very
    first note no longer fades in, which made the first hit of every export slightly soft. Otherwise
