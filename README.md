@@ -17,7 +17,15 @@ instrument, play together, and you can change everything while they do.
 - **Held notes:** join neighbouring notes into one long tone
 - **WAV export** of the channels you select
 
-## Getting started
+## Download
+
+**[Download Oscilator.exe](https://github.com/jabucilosarac-gif/Oscilator/releases/latest/download/Oscilator.exe)**
+for 64-bit Windows, and run it. There is nothing to install.
+
+Windows may warn about an unknown publisher, because the file isn't signed. All versions are on the
+[releases page](https://github.com/jabucilosarac-gif/Oscilator/releases).
+
+## Building it yourself
 
 You need [Rust](https://rustup.rs). On Windows, also install the Visual Studio C++ Build Tools.
 
