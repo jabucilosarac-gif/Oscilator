@@ -1,0 +1,28 @@
+# Pushing a version tag (for example v0.1.0) tests the app, builds it for Windows
+# and publishes Oscilator.exe as a GitHub release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Build the C runtime in, so the .exe runs without installing anything else.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup update stable --no-self-update
+      - run: rustup default stable
+      - run: cargo test --release --locked
+      - run: cargo build --release --locked
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" target/release/Oscilator.exe --title "Oscilator $GITHUB_REF_NAME" --notes "Windows 64-bit. Download Oscilator.exe and run it; no installation needed."
