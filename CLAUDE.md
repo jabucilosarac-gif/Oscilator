@@ -1,7 +1,11 @@
 # Oscilator
 
 A small live music tool in Rust: six oscillator channels, each with its own 16-step rhythm,
-mixed together and editable while they play. The original request is in `uputstvo` (Serbian).
+mixed together and editable while they play.
+
+The original request: an audio oscillator in Rust with sine, square, saw and triangle waveforms,
+frequency control, easy rhythm, a console to play several at once, help with staying in key and
+in time, a simple GUI, and live changes during playback.
 
 This file is the project's memory. Claude Code loads it automatically, so work can continue on
 another computer. **Update it whenever a feature, decision or known issue changes.**
@@ -102,6 +106,7 @@ All on 2026-12-21:
 4. **Review:** fixed held-down keys toggling repeatedly; made the engine faster (from about 105x to
    140-200x real time with all channels sounding) with the same sound; removed duplicate code and
    linter warnings; wrote this file.
+5. **Published** on GitHub; added `README.md` (for visitors; keep it in step with the features).
 
 ## Ideas for next
 
