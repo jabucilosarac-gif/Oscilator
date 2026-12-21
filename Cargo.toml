@@ -1,0 +1,13 @@
+[package]
+name = "Oscilator"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+cpal = "0.18.2"
+eframe = "0.38.1"
+rfd = "0.18.0"
+
+# Audio is computed in real time, so even the debug build has to be optimized.
+[profile.dev]
+opt-level = 2

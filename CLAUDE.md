@@ -1,0 +1,113 @@
+# Oscilator
+
+A small live music tool in Rust: six oscillator channels, each with its own 16-step rhythm,
+mixed together and editable while they play. The original request is in `uputstvo` (Serbian).
+
+This file is the project's memory. Claude Code loads it automatically, so work can continue on
+another computer. **Update it whenever a feature, decision or known issue changes.**
+
+## Working agreements
+
+- The user may write in Serbian. Reply in English, and keep the app, code and comments in English.
+- Keep the GUI simple. Every setting must take effect live, during playback.
+- Claude cannot hear the output. Check sound with tests, and ask the user to judge how it sounds.
+
+## Setting up on a new computer
+
+1. Install Rust from https://rustup.rs (last used: 1.100.1; the project uses edition 2024).
+   On Windows, also install the Visual Studio C++ Build Tools.
+2. Copy or clone this folder. `target/` is not needed; it is rebuilt.
+3. Run the commands below.
+
+| Command | What it does |
+|---|---|
+| `cargo run` | Start the app. Already optimized (`opt-level = 2` in the dev profile) |
+| `cargo test` | Run all tests; takes under a second once compiled |
+| `cargo test speed -- --ignored --nocapture` | Measure engine speed |
+| `cargo clippy --all-targets` | Linter; currently no warnings |
+
+The app has only been run on Windows 11.
+
+## Code map
+
+| File | Responsibility |
+|---|---|
+| `src/main.rs` | GUI (egui/eframe), keyboard shortcuts, export menu, GUI tests |
+| `src/engine.rs` | `Song` (all settings) and `Engine` (turns a song into samples) |
+| `src/sound.rs` | Waveforms, `Sound` settings, instrument `PRESETS`, plucked string |
+| `src/music.rs` | Notes, scales, evenly spread rhythms, random numbers |
+| `src/audio.rs` | Sound card output (cpal) |
+| `src/wav.rs` | WAV export |
+
+How it fits together:
+
+- The GUI owns a `Song` and copies it into `Shared.song` on every frame. The audio callback takes
+  a copy with `try_lock`, so it never waits for the GUI. `Song` is `Copy`, so nothing is allocated.
+- `Engine::set_song` returns early if nothing changed. Otherwise `apply_song` recalculates the
+  frequencies and envelope rates, which keeps `next_sample` cheap.
+- WAV export uses the same `Engine`, so a file sounds the same as live playback.
+- A `Step` stores a pitch as scale degrees from the channel's base note, not as a fixed note.
+  That is why changing the key or scale moves the whole song and keeps it in tune.
+
+Common changes:
+
+- **New instrument:** add a row to `PRESETS` in `sound.rs` and update the array length. The tuning
+  and loudness test covers it automatically.
+- **New scale:** add a row to `SCALES` in `music.rs` and update the array length.
+- **New rhythm:** add a row to `RHYTHMS` in `main.rs` and update the array length.
+- **New per-channel setting:** add it to `Channel` or `Sound` in the engine, then to the GUI.
+
+## Features
+
+- 6 channels with on/off, solo, volume, instrument and waveform. Keys: Space = play/stop,
+  1-6 = channels.
+- Waveforms: Sine, Square, Saw, Triangle, Organ, Bell, Pluck. 14 instrument presets.
+- Base note by slider, +/- buttons or list. "Stay in key" snaps to one of 7 scales in any key.
+- Steps: click an empty one to add a note, click a note for the tone list, drag to change pitch,
+  right-click to remove.
+- Rhythm presets, evenly spread hits, swing, tap tempo, random melody.
+- Held tones: "Join same notes", "Join with next note" on a step, or "Continuous tone".
+- WAV export (48 kHz, 16-bit, mono) of the selected channels, 1-64 bars, last notes ring out.
+
+## Decisions worth knowing
+
+- **Plucked instruments and Bell sounds fade even when held,** and are struck again at the start of
+  each bar. Otherwise a held one would go silent for good.
+- **"Join same notes" does not join across the bar line** unless all 16 steps are the same note.
+- **Changing rhythm, hits or melody clears joins,** so old joins don't reappear unexpectedly.
+- **The tone filter never closes completely.** When it did, low electric piano notes drifted about
+  6 cents flat.
+- **GUI tests run without a window** (see `Gui` in `main.rs`) and find things by visible text.
+  Sending clicks to the real window was unreliable, because the user's mouse interferes.
+
+## Known issues and limits
+
+- `cargo build --release` failed on the first computer (2026-12-21) with "Access is denied": the
+  `cpal` build script's `.exe` vanished right after it was built. The antivirus on that
+  computer is the suspected cause, not confirmed. Not retried since. Don't try to get
+  around the antivirus; the user or their administrator has to allow it. `cargo run` works.
+- Songs cannot be saved or loaded; everything is lost when the app closes.
+- The file name window of the WAV export has not been tested automatically.
+- Switching a held "Continuous tone" to a plucked instrument is silent until the next bar starts.
+
+## History
+
+All on 2026-12-21:
+
+1. **First version:** engine, 4 waveforms, 6 channels, 16 steps, scales, rhythms, live GUI
+   (in Serbian).
+2. **Instruments and export:** everything translated to English, tone lists, 14 presets, sound
+   settings, Organ/Bell/Pluck waveforms, WAV export.
+3. **Held tones and channel export:** joining notes, choosing which channels go into the WAV.
+4. **Review:** fixed held-down keys toggling repeatedly; made the engine faster (from about 105x to
+   140-200x real time with all channels sounding) with the same sound; removed duplicate code and
+   linter warnings; wrote this file.
+
+## Ideas for next
+
+Suggestions, not requested by the user yet:
+
+- Save and load songs.
+- Drum sounds.
+- Patterns longer than one bar.
+- One WAV file per channel in a single export.

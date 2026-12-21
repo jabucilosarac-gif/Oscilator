@@ -1,0 +1,7 @@
+Napravi audio oscilator koristi Rust
+da moze da se menja wveform sine, square, saw, trianglea ida ima kontrolu nad frekvencijom 
+da se lako odredjuje  ritam i da ima konzolu tako da moze da se ukljuci par komada od jednom
+mozes da koristis sva olaksanja kako bi zvuk hvatao tonalitet i ritam lakse 
+da ima prost GUI
+i da uzivo mogu da ga menjam i reprodukujem
+
