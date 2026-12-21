@@ -1,6 +1,7 @@
 //! Connection to the sound card.
 
 use crate::engine::{Engine, Song};
+use crate::record::Tap;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 pub struct Shared {
     pub song: Mutex<Song>,
     pub step: AtomicUsize,
+    pub tap: Arc<Tap>,
     pub error: Mutex<Option<String>>,
 }
 
@@ -41,6 +43,7 @@ fn build<T: SizedSample + FromSample<f32>>(
     let channels = config.channels as usize;
     let song = *shared.song.lock().unwrap();
     let mut engine = Engine::new(config.sample_rate as f32, song);
+    shared.tap.sample_rate.store(config.sample_rate, Ordering::Relaxed);
     let errors = shared.clone();
 
     let stream = device
@@ -53,7 +56,9 @@ fn build<T: SizedSample + FromSample<f32>>(
                     engine.set_song(song);
                 }
                 for frame in data.chunks_mut(channels) {
-                    frame.fill(T::from_sample(engine.next_sample()));
+                    let sample = engine.next_sample();
+                    shared.tap.push(sample);
+                    frame.fill(T::from_sample(sample));
                 }
                 shared.step.store(engine.current_step(), Ordering::Relaxed);
             },
@@ -69,4 +74,34 @@ fn build<T: SizedSample + FromSample<f32>>(
         .map_err(|e| e.to_string())?;
     stream.play().map_err(|e| e.to_string())?;
     Ok(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::record::Recorder;
+    use std::time::Duration;
+
+    /// Plays and records one second on the real sound card:
+    /// `cargo test sound_card -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn sound_card_is_recorded() {
+        let song = Song { playing: true, master: 0.1, ..Song::default() };
+        let shared = Arc::new(Shared {
+            song: Mutex::new(song),
+            step: AtomicUsize::new(0),
+            tap: Arc::new(Tap::new()),
+            error: Mutex::new(None),
+        });
+        let _stream = start(shared.clone()).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let recorder = Recorder::start(shared.tap.clone());
+        std::thread::sleep(Duration::from_secs(1));
+        let take = recorder.stop();
+        let seconds = take.samples.len() as f32 / take.sample_rate as f32;
+        println!("{seconds:.2} s at {} Hz", take.sample_rate);
+        assert!((0.8..1.2).contains(&seconds));
+        assert!(take.samples.iter().any(|s| s.abs() > 300));
+    }
 }

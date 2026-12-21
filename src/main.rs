@@ -3,26 +3,46 @@
 mod audio;
 mod engine;
 mod music;
+mod record;
 mod sound;
 mod wav;
 
 use audio::Shared;
 use eframe::egui::{self, Color32, Popup, PopupCloseBehavior, RichText, SetOpenCommand, Slider};
-use engine::{CHANNELS, MAX_FREQ, MIN_FREQ, STEPS, Song};
+use engine::{KEYS, MAX_CHANNELS, MAX_FREQ, MIN_FREQ, STEPS, Song};
 use music::{NOTE_NAMES, SCALES, euclid, freq_to_midi, midi_to_freq, next_random, note_name};
-use sound::{PRESETS, Waveform, preset_name};
+use record::{Recorder, Take, Tap};
+use sound::{PRESETS, Sound, Waveform, preset_name};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-const COLORS: [Color32; CHANNELS] = [
+const COLORS: [Color32; 8] = [
     Color32::from_rgb(239, 131, 84),
     Color32::from_rgb(92, 184, 214),
     Color32::from_rgb(232, 196, 90),
     Color32::from_rgb(128, 200, 120),
     Color32::from_rgb(220, 120, 170),
     Color32::from_rgb(160, 140, 230),
+    Color32::from_rgb(100, 200, 180),
+    Color32::from_rgb(200, 160, 130),
 ];
+
+const KEYBOARD_COLOR: Color32 = Color32::from_rgb(120, 180, 255);
+
+/// Keys that turn the first channels on and off.
+const NUMBERS: [egui::Key; 9] = {
+    use egui::Key::*;
+    [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8, Num9]
+};
+
+/// The computer keys that play the piano, from its leftmost key. They are laid out like a piano:
+/// white keys on the row of A, black ones above. Shift reaches the rest, an octave higher.
+const PIANO_KEYS: [egui::Key; 16] = {
+    use egui::Key::*;
+    [A, W, S, E, D, F, T, G, Y, H, U, J, K, O, L, P]
+};
 
 const RHYTHMS: [(&str, &[usize]); 6] = [
     ("Quarter notes (4/4)", &[0, 4, 8, 12]),
@@ -40,7 +60,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1000.0, 800.0])
-            .with_min_inner_size([940.0, 400.0]),
+            .with_min_inner_size([940.0, 500.0]),
         ..Default::default()
     };
     eframe::run_native(
@@ -55,7 +75,8 @@ fn main() -> eframe::Result {
     )
 }
 
-enum Export {
+/// What the file window and the writing of a file are up to.
+enum Saving {
     Idle,
     Running,
     Done(String),
@@ -84,6 +105,15 @@ impl Selection {
         self.steps = [false; STEPS];
     }
 
+    /// Keeps the selection on its channel when another one is removed.
+    fn channel_removed(&mut self, ch: usize) {
+        if self.channel == ch {
+            self.clear();
+        } else if self.channel > ch {
+            self.channel -= 1;
+        }
+    }
+
     fn click(&mut self, ch: usize, i: usize, range: bool) {
         if self.count(ch) == 0 {
             (self.channel, self.anchor) = (ch, i);
@@ -105,6 +135,18 @@ enum Edit {
     Join(bool),
 }
 
+/// How the piano keyboard is being played. Bits stand for keys, as in `Keyboard::held`.
+#[derive(Default)]
+struct Playing {
+    /// The key under the pressed mouse button.
+    mouse: Option<usize>,
+    /// Keys held on the computer keyboard.
+    typed: u32,
+    /// Notes stay until their key is pressed again; `latched` are the ones that do.
+    hold: bool,
+    latched: u32,
+}
+
 struct App {
     song: Song,
     shared: Arc<Shared>,
@@ -113,11 +155,18 @@ struct App {
     /// Pixels dragged since the last note change while dragging a step.
     drag: f32,
     selection: Selection,
+    show_keyboard: bool,
+    playing: Playing,
+    /// A channel was just added, so scroll to it.
+    channel_added: bool,
     random: u32,
     export_bars: u32,
     /// Channels ticked for export; `None` follows whatever is playing.
-    export_channels: Option<[bool; CHANNELS]>,
-    export: Arc<Mutex<Export>>,
+    export_channels: Option<[bool; MAX_CHANNELS]>,
+    saving: Arc<Mutex<Saving>>,
+    recorder: Option<Recorder>,
+    /// The last recording, until it is saved or discarded.
+    take: Option<Arc<Take>>,
 }
 
 impl App {
@@ -129,21 +178,30 @@ impl App {
             shared: Arc::new(Shared {
                 song: Mutex::new(song),
                 step: AtomicUsize::new(0),
+                tap: Arc::new(Tap::new()),
                 error: Mutex::new(None),
             }),
             stream: None,
             taps: Vec::new(),
             drag: 0.0,
             selection: Selection::default(),
+            show_keyboard: true,
+            playing: Playing::default(),
+            channel_added: false,
             random: seed | 1,
             export_bars: 4,
             export_channels: None,
-            export: Arc::new(Mutex::new(Export::Idle)),
+            saving: Arc::new(Mutex::new(Saving::Idle)),
+            recorder: None,
+            take: None,
         }
     }
 
     fn connect_audio(&mut self) {
+        // The new sound card may run at another sample rate, so a recording ends here.
+        self.stop_recording();
         self.stream = None;
+        self.shared.tap.sample_rate.store(0, Ordering::Relaxed);
         *self.shared.error.lock().unwrap() = None;
         match audio::start(self.shared.clone()) {
             Ok(stream) => self.stream = Some(stream),
@@ -167,27 +225,41 @@ impl App {
         }
     }
 
-    /// Asks where to save and renders in the background, so playback and the GUI keep running.
-    fn start_export(
+    /// Follows the channel itself, so it keeps its color when others are removed.
+    fn color(&self, ch: usize) -> Color32 {
+        COLORS[self.song.channels[ch].id % COLORS.len()]
+    }
+
+    fn remove_channel(&mut self, ch: usize) {
+        if let Some(selected) = &mut self.export_channels {
+            selected[ch] = false;
+            selected[ch..self.song.count].rotate_left(1);
+        }
+        self.selection.channel_removed(ch);
+        self.song.remove_channel(ch);
+    }
+
+    /// Asks where to save and does it in the background, so playback and the GUI keep running.
+    fn save_file(
         &self,
         ctx: &egui::Context,
         frame: &eframe::Frame,
-        channels: [bool; CHANNELS],
+        (title, file_name): (&str, &str),
+        write: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
     ) {
         let dialog = rfd::FileDialog::new()
             .set_parent(frame)
-            .set_title("Export WAV")
+            .set_title(title)
             .add_filter("WAV audio", &["wav"])
-            .set_file_name("song.wav");
-        let (song, bars) = (self.song, self.export_bars);
-        let (status, ctx) = (self.export.clone(), ctx.clone());
-        *status.lock().unwrap() = Export::Running;
+            .set_file_name(file_name);
+        let (status, ctx) = (self.saving.clone(), ctx.clone());
+        *status.lock().unwrap() = Saving::Running;
         std::thread::spawn(move || {
             let result = match dialog.save_file() {
-                None => Export::Idle,
-                Some(path) => match wav::export(&path, song, channels, bars) {
-                    Ok(()) => Export::Done(format!("Saved {}", path.display())),
-                    Err(e) => Export::Failed(format!("Export failed: {e}")),
+                None => Saving::Idle,
+                Some(path) => match write(&path) {
+                    Ok(()) => Saving::Done(format!("Saved {}", path.display())),
+                    Err(e) => Saving::Failed(format!("Saving failed: {e}")),
                 },
             };
             *status.lock().unwrap() = result;
@@ -195,8 +267,62 @@ impl App {
         });
     }
 
+    fn is_saving(&self) -> bool {
+        matches!(*self.saving.lock().unwrap(), Saving::Running)
+    }
+
+    fn stop_recording(&mut self) {
+        if let Some(recorder) = self.recorder.take() {
+            self.take = Some(Arc::new(recorder.stop()));
+        }
+    }
+
+    fn save_take(&self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if let Some(take) = self.take.clone() {
+            let names = ("Save recording", "recording.wav");
+            self.save_file(ctx, frame, names, move |path| take.save(path));
+        }
+    }
+
+    /// Records everything that is heard, as it is played and changed.
+    fn recording(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
+        const RED: Color32 = Color32::from_rgb(170, 60, 60);
+        if let Some(recorder) = &self.recorder {
+            let time = recorder.seconds();
+            let text = format!("⏹ Stop recording  {}:{:02}", time / 60, time % 60);
+            let stop = egui::Button::new(RichText::new(text).color(Color32::WHITE)).fill(RED);
+            if ui.add(stop).clicked() {
+                self.stop_recording();
+                if !self.is_saving() {
+                    self.save_take(ui.ctx(), frame);
+                }
+            }
+        } else if self.take.as_ref().is_some_and(|take| !take.saved.load(Ordering::Relaxed)) {
+            // Still here after closing the file window without saving.
+            ui.add_enabled_ui(!self.is_saving(), |ui| {
+                if ui.button("Save recording…").clicked() {
+                    self.save_take(ui.ctx(), frame);
+                }
+                if ui.button("Discard").on_hover_text("Throw this recording away").clicked() {
+                    self.take = None;
+                }
+            });
+        } else {
+            self.take = None; // saved
+            let connected = self.shared.tap.sample_rate.load(Ordering::Relaxed) > 0;
+            let record = RichText::new("● Record").color(Color32::from_rgb(240, 110, 110));
+            let record = ui
+                .add_enabled(connected, egui::Button::new(record))
+                .on_hover_text("Record everything you hear, including the keyboard and live changes")
+                .on_disabled_hover_text("Audio is not working");
+            if record.clicked() {
+                self.recorder = Some(Recorder::start(self.shared.tap.clone()));
+            }
+        }
+    }
+
     fn export_menu(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
-        let running = matches!(*self.export.lock().unwrap(), Export::Running);
+        let running = self.is_saving();
         let button = ui.add_enabled(!running, egui::Button::new("💾 Export WAV…"));
         // Stays open while ticking channels.
         let popup = Popup::menu(&button).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
@@ -205,9 +331,9 @@ impl App {
             let playing = std::array::from_fn(|ch| self.song.audible(ch));
             let mut selected = self.export_channels.unwrap_or(playing);
             let mut changed = false;
-            for (ch, on) in selected.iter_mut().enumerate() {
+            for (ch, on) in selected.iter_mut().enumerate().take(self.song.count) {
                 let name = preset_name(&self.song.channels[ch].sound);
-                let text = RichText::new(format!("{}: {name}", ch + 1)).color(COLORS[ch]);
+                let text = RichText::new(format!("{}: {name}", ch + 1)).color(self.color(ch));
                 changed |= ui.checkbox(on, text).changed();
             }
             if changed {
@@ -215,7 +341,7 @@ impl App {
             }
             ui.horizontal(|ui| {
                 if ui.button("All").clicked() {
-                    self.export_channels = Some([true; CHANNELS]);
+                    self.export_channels = Some(std::array::from_fn(|ch| ch < self.song.count));
                 }
                 let follow = ui.button("Same as playing");
                 if follow.on_hover_text("Follow the On and Solo buttons").clicked() {
@@ -229,7 +355,10 @@ impl App {
             });
             let any = selected.contains(&true);
             if ui.add_enabled(any, egui::Button::new("Save as…")).clicked() {
-                self.start_export(ui.ctx(), frame, selected);
+                let (song, bars) = (self.song, self.export_bars);
+                self.save_file(ui.ctx(), frame, ("Export WAV", "song.wav"), move |path| {
+                    wav::export(path, song, selected, bars)
+                });
                 ui.close();
             }
         });
@@ -282,15 +411,16 @@ impl App {
                 });
             ui.separator();
             self.export_menu(ui, frame);
-            match &*self.export.lock().unwrap() {
-                Export::Idle => {}
-                Export::Running => {
+            self.recording(ui, frame);
+            match &*self.saving.lock().unwrap() {
+                Saving::Idle => {}
+                Saving::Running => {
                     ui.spinner();
                 }
-                Export::Done(text) => {
+                Saving::Done(text) => {
                     ui.add(egui::Label::new(RichText::new(text).color(Color32::LIGHT_GREEN)).truncate());
                 }
-                Export::Failed(text) => {
+                Saving::Failed(text) => {
                     ui.add(egui::Label::new(RichText::new(text).color(Color32::LIGHT_RED)).truncate());
                 }
             }
@@ -311,7 +441,10 @@ impl App {
         ui.add_space(6.0);
     }
 
-    fn channel(&mut self, ui: &mut egui::Ui, ch: usize) {
+    /// Returns true if the channel should be removed.
+    fn channel(&mut self, ui: &mut egui::Ui, ch: usize) -> bool {
+        let color = self.color(ch);
+        let mut remove = false;
         ui.horizontal(|ui| {
             let c = &mut self.song.channels[ch];
             let text = RichText::new(format!("{} {}", ch + 1, if c.on { "ON" } else { "OFF" }))
@@ -319,28 +452,28 @@ impl App {
                 .color(if c.on { Color32::BLACK } else { Color32::GRAY });
             let mut power = egui::Button::new(text).min_size(egui::vec2(56.0, 24.0));
             if c.on {
-                power = power.fill(COLORS[ch]);
+                power = power.fill(color);
             }
-            if ui.add(power).on_hover_text(format!("Key: {}", ch + 1)).clicked() {
+            let mut power = ui.add(power);
+            if ch < NUMBERS.len() {
+                power = power.on_hover_text(format!("Key: {}", ch + 1));
+            }
+            if power.clicked() {
                 c.on = !c.on;
             }
             ui.toggle_value(&mut c.solo, "Solo");
             ui.separator();
-            egui::ComboBox::from_id_salt("instrument")
-                .width(120.0)
-                .height(400.0)
-                .selected_text(preset_name(&c.sound))
-                .show_ui(ui, |ui| {
-                    for (name, preset) in PRESETS {
-                        ui.selectable_value(&mut c.sound, preset, name);
-                    }
-                });
-            for (waveform, name) in Waveform::ALL {
-                ui.selectable_value(&mut c.sound.waveform, waveform, name);
-            }
+            instrument(ui, &mut c.sound);
             ui.separator();
             ui.label("Volume");
             percent(ui, &mut c.volume, 0.0..=1.0);
+            ui.separator();
+            // Asks first, because a removed channel cannot be brought back.
+            ui.add_enabled_ui(self.song.count > 1, |ui| {
+                ui.menu_button("Remove…", |ui| {
+                    remove = ui.button(format!("Remove channel {}", ch + 1)).clicked();
+                });
+            });
         });
 
         ui.horizontal(|ui| self.frequency(ui, ch));
@@ -414,7 +547,11 @@ impl App {
         if !self.song.channels[ch].hold {
             self.steps(ui, ch);
         }
-        ui.collapsing("Sound settings", |ui| self.sound_settings(ui, ch));
+        ui.collapsing("Sound settings", |ui| {
+            let sound = &mut self.song.channels[ch].sound;
+            sound_settings(ui, sound, true);
+        });
+        remove
     }
 
     fn frequency(&mut self, ui: &mut egui::Ui, ch: usize) {
@@ -456,7 +593,7 @@ impl App {
         egui::ComboBox::from_id_salt("note")
             .width(70.0)
             .height(300.0)
-            .selected_text(RichText::new(note_name(heard)).strong().color(COLORS[ch]))
+            .selected_text(RichText::new(note_name(heard)).strong().color(self.color(ch)))
             .show_ui(ui, |ui| {
                 let lowest = freq_to_midi(MIN_FREQ).ceil() as i32;
                 let highest = freq_to_midi(MAX_FREQ).floor() as i32;
@@ -478,30 +615,6 @@ impl App {
         if snap {
             ui.label(format!("{heard:.1} Hz"));
         }
-    }
-
-    fn sound_settings(&mut self, ui: &mut egui::Ui, ch: usize) {
-        let s = &mut self.song.channels[ch].sound;
-        let seconds = |value, max| {
-            Slider::new(value, 0.01..=max).logarithmic(true).max_decimals(2).suffix(" s")
-        };
-        egui::Grid::new("sound").num_columns(8).show(ui, |ui| {
-            ui.label("Attack").on_hover_text("How slowly a note fades in");
-            ui.add(seconds(&mut s.attack, 1.0));
-            ui.label("Decay").on_hover_text("How long it takes to drop to the sustain level");
-            ui.add(seconds(&mut s.decay, 5.0));
-            ui.label("Sustain").on_hover_text("Level while the note is held (not used by Pluck)");
-            percent(ui, &mut s.sustain, 0.0..=1.0);
-            ui.label("Release").on_hover_text("How long a note rings after it ends");
-            ui.add(seconds(&mut s.release, 3.0));
-            ui.end_row();
-            ui.label("Tone").on_hover_text("Dark to bright");
-            percent(ui, &mut s.tone, 0.0..=1.0);
-            ui.label("Vibrato");
-            percent(ui, &mut s.vibrato, 0.0..=1.0);
-            ui.label("Length").on_hover_text("Note length within its step");
-            percent(ui, &mut s.length, 0.05..=1.0);
-        });
     }
 
     /// The steps an action applies to: one step, or for `None` all the selected ones.
@@ -586,6 +699,7 @@ impl App {
     fn steps(&mut self, ui: &mut egui::Ui, ch: usize) {
         let playhead = self.song.playing.then(|| self.shared.step.load(Ordering::Relaxed));
         let audible = self.song.audible(ch);
+        let color = self.color(ch);
         ui.horizontal(|ui| {
             const GAP: f32 = 4.0;
             const BEAT_GAP: f32 = 6.0;
@@ -643,8 +757,8 @@ impl App {
                 let picked = self.song.channels[ch].steps[i];
 
                 let fill = match (picked.on, audible) {
-                    (true, true) => COLORS[ch],
-                    (true, false) => COLORS[ch].gamma_multiply(0.45),
+                    (true, true) => color,
+                    (true, false) => color.gamma_multiply(0.45),
                     _ => Color32::from_gray(if (i / 4) % 2 == 0 { 55 } else { 42 }),
                 };
                 let painter = ui.painter();
@@ -684,12 +798,146 @@ impl App {
         });
     }
 
+    fn press(&mut self, key: usize) {
+        if self.playing.hold {
+            self.playing.latched ^= 1 << key;
+            if self.playing.latched & (1 << key) == 0 {
+                return;
+            }
+        }
+        let strikes = &mut self.song.keyboard.strikes[key];
+        *strikes = strikes.wrapping_add(1);
+    }
+
+    fn keyboard(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.toggle_value(&mut self.show_keyboard, RichText::new("Keyboard").strong())
+                .on_hover_text("Show or hide the piano keyboard");
+            if self.show_keyboard {
+                let keyboard = &mut self.song.keyboard;
+                ui.separator();
+                instrument(ui, &mut keyboard.sound);
+                ui.separator();
+                ui.label("Volume");
+                percent(ui, &mut keyboard.volume, 0.0..=1.0);
+            }
+        });
+        if !self.show_keyboard {
+            self.playing.latched = 0;
+            self.playing.mouse = None;
+            self.song.keyboard.held = 0;
+            ui.add_space(4.0);
+            return;
+        }
+        ui.horizontal(|ui| {
+            let keyboard = &mut self.song.keyboard;
+            ui.label("Octave");
+            let mut octave = keyboard.lowest;
+            if ui.add_enabled(octave > 24, egui::Button::new("−")).clicked() {
+                octave -= 12;
+            }
+            let name = |midi| note_name(midi_to_freq(midi as f32));
+            ui.strong(format!("{} to {}", name(octave), name(octave + KEYS as i32 - 1)));
+            if ui.add_enabled(octave < 84, egui::Button::new("+")).clicked() {
+                octave += 12;
+            }
+            if octave != keyboard.lowest {
+                keyboard.lowest = octave;
+                self.playing.latched = 0;
+            }
+            ui.separator();
+            let hold = ui.toggle_value(&mut self.playing.hold, "Hold notes");
+            if hold.on_hover_text("Notes sound until you press their key again").changed() {
+                self.playing.latched = 0;
+            }
+            ui.separator();
+            ui.weak(
+                "Play with the mouse, or with the letters shown on the keys \
+                 (Shift = an octave higher)",
+            );
+        });
+        ui.collapsing("Sound settings", |ui| {
+            sound_settings(ui, &mut self.song.keyboard.sound, false);
+        });
+        self.piano(ui);
+        ui.add_space(4.0);
+    }
+
+    fn piano(&mut self, ui: &mut egui::Ui) {
+        let size = egui::vec2(ui.available_width().min(1000.0), 96.0);
+        let (piano, response) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+        let white = (0..KEYS).filter(|key| !is_black(*key));
+        let black = (0..KEYS).filter(|key| is_black(*key));
+        // Drawn from back to front: black keys lie on top of the white ones.
+        let keys: [usize; KEYS] = {
+            let mut keys = white.chain(black);
+            std::array::from_fn(|_| keys.next().unwrap())
+        };
+        let down = response.is_pointer_button_down_on();
+        // A click can begin and end within one frame, and must still play.
+        let mouse = (down || response.clicked())
+            .then(|| response.interact_pointer_pos())
+            .flatten()
+            .and_then(|pos| keys.into_iter().rfind(|key| key_rect(piano, *key).contains(pos)));
+        if mouse != self.playing.mouse {
+            self.playing.mouse = mouse;
+            if let Some(key) = mouse {
+                self.press(key);
+            }
+        }
+        if mouse.is_some() && !down {
+            ui.ctx().request_repaint(); // to let go of the key
+        }
+        let held = if self.playing.hold {
+            self.playing.latched
+        } else {
+            self.playing.typed | mouse.map_or(0, |key| 1 << key)
+        };
+        self.song.keyboard.held = held;
+
+        let keyboard = &self.song.keyboard;
+        let painter = ui.painter();
+        for key in keys {
+            let rect = key_rect(piano, key);
+            let black = is_black(key);
+            let (fill, text) = match (keyboard.is_held(key), black) {
+                (true, _) => (KEYBOARD_COLOR, Color32::BLACK),
+                (false, true) => (Color32::from_gray(25), Color32::LIGHT_GRAY),
+                (false, false) => (Color32::from_gray(225), Color32::from_gray(60)),
+            };
+            painter.rect_filled(rect, 3.0, fill);
+            let edge = egui::Stroke::new(1.0, Color32::from_gray(90));
+            painter.rect_stroke(rect, 3.0, edge, egui::StrokeKind::Inside);
+            let write = |up: f32, text: &str, color| {
+                let pos = rect.center_bottom() - egui::vec2(0.0, up);
+                let font = egui::FontId::proportional(12.0);
+                painter.text(pos, egui::Align2::CENTER_CENTER, text, font, color);
+            };
+            if !black {
+                write(10.0, &note_name(keyboard.freq(key)), text);
+            }
+            if let Some(letter) = PIANO_KEYS.get(key) {
+                write(if black { 10.0 } else { 26.0 }, letter.name(), text);
+            }
+            let midi = keyboard.lowest + key as i32;
+            if self.song.snap && SCALES[self.song.scale].contains(self.song.root as i32, midi) {
+                let dot = rect.center_top() + egui::vec2(0.0, if black { 8.0 } else { 52.0 });
+                painter.circle_filled(dot, 3.0, Color32::from_rgb(60, 170, 90));
+            }
+        }
+        response.on_hover_text_at_pointer("Green dots mark the notes of the chosen key");
+    }
+
     fn shortcuts(&mut self, ui: &egui::Ui) {
         use egui::Key;
-        const NUMBERS: [Key; CHANNELS] =
-            [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6];
+        let typing = ui.ctx().text_edit_focused();
+        // In another window, letting go of a key would go unnoticed.
+        if typing || !self.show_keyboard || !ui.input(|input| input.focused) {
+            self.playing.typed = 0;
+        }
         // While a number is being typed into a field, the keys belong to that field.
-        if ui.ctx().text_edit_focused() {
+        if typing {
             return;
         }
         // An open menu uses Esc to close itself.
@@ -699,15 +947,41 @@ impl App {
         ui.input_mut(|input| {
             // Handled keys are removed, so Space doesn't also press a focused button.
             input.events.retain(|event| {
-                let egui::Event::Key { key, pressed: true, repeat, modifiers, .. } = event else {
+                let egui::Event::Key { key, physical_key, pressed, repeat, modifiers } = event
+                else {
                     return true;
                 };
+                // By position, so that it is a piano on every keyboard layout.
+                let place = physical_key.unwrap_or(*key);
+                let piano = PIANO_KEYS.iter().position(|k| *k == place);
+                if !pressed {
+                    if let Some(note) = piano {
+                        // Shift may have changed since the key was pressed.
+                        self.playing.typed &= !(1 << note | 1 << (note + 12));
+                    }
+                    return true;
+                }
+                if modifiers.ctrl || modifiers.alt || modifiers.command {
+                    return true;
+                }
+                if let Some(note) = piano
+                    && self.show_keyboard
+                {
+                    let note = if modifiers.shift { note + 12 } else { note };
+                    if !repeat && note < KEYS {
+                        self.playing.typed |= 1 << note;
+                        self.press(note);
+                    }
+                    return false;
+                }
                 if modifiers.any() {
                     return true;
                 }
                 let toggled = if *key == Key::Space {
                     &mut self.song.playing
-                } else if let Some(ch) = NUMBERS.iter().position(|k| k == key) {
+                } else if let Some(ch) =
+                    NUMBERS.iter().take(self.song.count).position(|k| k == key)
+                {
                     &mut self.song.channels[ch].on
                 } else {
                     return true;
@@ -717,6 +991,65 @@ impl App {
                 false
             });
         });
+    }
+}
+
+/// Instrument list and waveform buttons.
+fn instrument(ui: &mut egui::Ui, sound: &mut Sound) {
+    egui::ComboBox::from_id_salt("instrument")
+        .width(120.0)
+        .height(400.0)
+        .selected_text(preset_name(sound))
+        .show_ui(ui, |ui| {
+            for (name, preset) in PRESETS {
+                ui.selectable_value(sound, preset, name);
+            }
+        });
+    for (waveform, name) in Waveform::ALL {
+        ui.selectable_value(&mut sound.waveform, waveform, name);
+    }
+}
+
+/// `steps`: whether notes are played by steps, which gives them a length.
+fn sound_settings(ui: &mut egui::Ui, s: &mut Sound, steps: bool) {
+    let seconds = |value, max| {
+        Slider::new(value, 0.01..=max).logarithmic(true).max_decimals(2).suffix(" s")
+    };
+    egui::Grid::new("sound").num_columns(8).show(ui, |ui| {
+        ui.label("Attack").on_hover_text("How slowly a note fades in");
+        ui.add(seconds(&mut s.attack, 1.0));
+        ui.label("Decay").on_hover_text("How long it takes to drop to the sustain level");
+        ui.add(seconds(&mut s.decay, 5.0));
+        ui.label("Sustain").on_hover_text("Level while the note is held (not used by Pluck)");
+        percent(ui, &mut s.sustain, 0.0..=1.0);
+        ui.label("Release").on_hover_text("How long a note rings after it ends");
+        ui.add(seconds(&mut s.release, 3.0));
+        ui.end_row();
+        ui.label("Tone").on_hover_text("Dark to bright");
+        percent(ui, &mut s.tone, 0.0..=1.0);
+        ui.label("Vibrato");
+        percent(ui, &mut s.vibrato, 0.0..=1.0);
+        if steps {
+            ui.label("Length").on_hover_text("Note length within its step");
+            percent(ui, &mut s.length, 0.05..=1.0);
+        }
+    });
+}
+
+fn is_black(key: usize) -> bool {
+    matches!(key % 12, 1 | 3 | 6 | 8 | 10)
+}
+
+/// Where a piano key is drawn. Black keys lie on top of the white ones.
+fn key_rect(piano: egui::Rect, key: usize) -> egui::Rect {
+    let whites = |keys: usize| (0..keys).filter(|k| !is_black(*k)).count() as f32;
+    let width = piano.width() / whites(KEYS);
+    let left = piano.left() + whites(key) * width;
+    if is_black(key) {
+        let size = egui::vec2(width * 0.6, piano.height() * 0.6);
+        egui::Rect::from_min_size(egui::pos2(left - size.x / 2.0, piano.top()), size)
+    } else {
+        egui::Rect::from_min_size(egui::pos2(left, piano.top()), egui::vec2(width, piano.height()))
     }
 }
 
@@ -735,22 +1068,44 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.shortcuts(ui);
         egui::Panel::top("transport").show(ui, |ui| self.transport(ui, frame));
+        egui::Panel::bottom("keyboard").show(ui, |ui| self.keyboard(ui));
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for ch in 0..CHANNELS {
-                    ui.push_id(ch, |ui| {
+                let mut removed = None;
+                for ch in 0..self.song.count {
+                    ui.push_id(self.song.channels[ch].id, |ui| {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
-                            self.channel(ui, ch);
+                            if self.channel(ui, ch) {
+                                removed = Some(ch);
+                            }
                         });
                     });
+                }
+                if let Some(ch) = removed {
+                    self.remove_channel(ch);
+                }
+                let room = self.song.count < MAX_CHANNELS;
+                let add = ui
+                    .add_enabled(room, egui::Button::new("+ Add channel"))
+                    .on_disabled_hover_text(format!("{MAX_CHANNELS} channels is the most"));
+                if std::mem::take(&mut self.channel_added) {
+                    add.scroll_to_me(None);
+                }
+                if add.clicked() {
+                    self.song.add_channel();
+                    self.channel_added = true;
                 }
             });
         });
 
         *self.shared.song.lock().unwrap() = self.song;
         // While playing, repaint for the playhead; otherwise now and then, for device errors.
-        let refresh = if self.song.playing { 16 } else { 500 };
+        let refresh = match (self.song.playing, &self.recorder) {
+            (true, _) => 16,
+            (false, Some(_)) => 200, // for the recording time
+            (false, None) => 500,
+        };
         ui.ctx().request_repaint_after(Duration::from_millis(refresh));
     }
 }
@@ -767,6 +1122,7 @@ mod tests {
         ctx: egui::Context,
         texts: Vec<(String, Pos2)>,
         time: f64,
+        focused: bool,
     }
 
     impl Gui {
@@ -776,6 +1132,7 @@ mod tests {
                 ctx: egui::Context::default(),
                 texts: Vec::new(),
                 time: 0.0,
+                focused: true,
             };
             gui.settle();
             gui
@@ -787,6 +1144,7 @@ mod tests {
                 screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 1100.0))),
                 time: Some(self.time),
                 events,
+                focused: self.focused,
                 ..Default::default()
             };
             let mut frame = eframe::Frame::_new_kittest();
@@ -829,6 +1187,19 @@ mod tests {
         fn click(&mut self, text: &str) {
             self.click_at(self.find(text), PointerButton::Primary);
         }
+    }
+
+    fn key_event(key: egui::Key, pressed: bool) -> Event {
+        key_with(key, None, pressed, false)
+    }
+
+    fn key_with(
+        key: egui::Key,
+        physical_key: Option<egui::Key>,
+        pressed: bool,
+        repeat: bool,
+    ) -> Event {
+        Event::Key { key, physical_key, pressed, repeat, modifiers: egui::Modifiers::NONE }
     }
 
     fn collect_texts(shape: &Shape, clip: egui::Rect, out: &mut Vec<(String, Pos2)>) {
@@ -899,19 +1270,136 @@ mod tests {
     #[test]
     fn holding_a_key_toggles_once() {
         let mut gui = Gui::new();
-        for (key, repeats) in [(egui::Key::Space, 4), (egui::Key::Num3, 3)] {
+        for (key, repeats) in [(egui::Key::Space, 4), (egui::Key::Num2, 2)] {
             for i in 0..=repeats {
-                gui.frame(vec![Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: i > 0,
-                    modifiers: egui::Modifiers::NONE,
-                }]);
+                gui.frame(vec![key_with(key, None, true, i > 0)]);
             }
         }
         assert!(gui.app.song.playing);
-        assert!(gui.app.song.channels[2].on);
+        assert!(!gui.app.song.channels[1].on);
+        gui.frame(vec![key_event(egui::Key::Num3, true)]);
+        assert!(!gui.app.song.channels[2].on, "there is no channel 3");
+    }
+
+    #[test]
+    fn channels_can_be_added_and_removed() {
+        let mut gui = Gui::new();
+        assert!(gui.shows("2 ON") && !gui.shows("3 ON"));
+        gui.click("+ Add channel");
+        assert!(gui.shows("3 ON") && gui.shows("Trumpet"));
+        assert!(gui.app.song.channels[2].steps.iter().all(|s| !s.on), "starts empty");
+        gui.app.selection = Selection { channel: 2, steps: [true; STEPS], anchor: 0 };
+
+        gui.click("Remove…"); // the first one on screen
+        gui.click("Remove channel 1");
+        assert_eq!(gui.app.song.count, 2);
+        assert!(gui.shows("Guitar") && gui.shows("Trumpet") && !gui.shows("Bass guitar"));
+        assert_eq!(gui.app.selection.count(1), STEPS, "the selection follows its channel");
+
+        for _ in 0..20 {
+            gui.app.song.add_channel();
+        }
+        gui.settle();
+        assert_eq!(gui.app.song.count, MAX_CHANNELS);
+    }
+
+    #[test]
+    fn piano_plays_with_the_mouse_and_the_computer_keys() {
+        let mut gui = Gui::new();
+        let held = |gui: &Gui| gui.app.song.keyboard.held;
+        let strikes = |gui: &Gui| gui.app.song.keyboard.strikes;
+
+        // F4 and B4 are outside the scale, so only the piano shows them.
+        let f4 = gui.find("F4");
+        gui.click("F4");
+        assert_eq!((strikes(&gui)[17], held(&gui)), (1, 0));
+        // Pressed and released within a single frame.
+        let button = |pressed| Event::PointerButton {
+            pos: f4,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        gui.frame(vec![button(true), button(false)]);
+        gui.settle();
+        assert_eq!((strikes(&gui)[17], held(&gui)), (2, 0));
+
+        // A chord; Y (G#) is the key between T and U wherever the layout puts the letter.
+        let y = key_with(egui::Key::Z, Some(egui::Key::Y), true, false);
+        gui.frame(vec![key_event(egui::Key::A, true), y]);
+        assert_eq!(held(&gui), 1 | 1 << 8);
+        gui.frame(vec![key_event(egui::Key::A, false)]);
+        assert_eq!(held(&gui), 1 << 8);
+        // With Shift an octave higher; letting go of Shift first must not leave it stuck.
+        let shifted = Event::Key {
+            key: egui::Key::J,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::SHIFT,
+        };
+        gui.frame(vec![shifted]);
+        assert_eq!(held(&gui), 1 << 8 | 1 << 23);
+        gui.frame(vec![key_event(egui::Key::J, false)]);
+        assert_eq!(held(&gui), 1 << 8);
+        gui.focused = false;
+        gui.settle();
+        assert_eq!(held(&gui), 0, "no note gets stuck when the window loses focus");
+        gui.focused = true;
+
+        gui.click("Hold notes");
+        gui.click("F4");
+        gui.click("B4");
+        assert_eq!(held(&gui), 1 << 17 | 1 << 23);
+        gui.click("F4");
+        assert_eq!(held(&gui), 1 << 23);
+        gui.click("Hold notes");
+        assert_eq!(held(&gui), 0);
+    }
+
+    #[test]
+    fn a_recording_is_kept_until_saved_or_discarded() {
+        let mut gui = Gui::new();
+        gui.click("● Record");
+        assert!(gui.app.recorder.is_none(), "disabled without a sound card");
+        gui.app.shared.tap.sample_rate.store(48000, Ordering::Relaxed);
+        gui.settle();
+        gui.click("● Record");
+        for _ in 0..100 {
+            gui.app.shared.tap.push(0.5);
+        }
+        gui.app.stop_recording(); // the button would also open the file window
+        gui.settle();
+        assert!(gui.shows("Save recording…") && !gui.shows("● Record"));
+        let take = gui.app.take.clone().unwrap();
+        assert_eq!(take.samples, [16384; 100]);
+
+        let path = std::env::temp_dir().join(format!("oscilator_take_{}.wav", std::process::id()));
+        take.save(&path).unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(size, 44 + 200);
+        gui.settle();
+        assert!(gui.shows("● Record"));
+
+        gui.click("● Record");
+        gui.app.stop_recording();
+        gui.settle();
+        gui.click("Discard");
+        assert!(gui.app.take.is_none() && gui.shows("● Record"));
+    }
+
+    #[test]
+    fn piano_has_its_own_sound_and_can_be_hidden() {
+        let mut gui = Gui::new();
+        gui.click("Electric piano");
+        gui.click("Trumpet");
+        assert_eq!(preset_name(&gui.app.song.keyboard.sound), "Trumpet");
+        assert_eq!(preset_name(&gui.app.song.channels[0].sound), "Bass guitar");
+        gui.click("Keyboard");
+        assert!(!gui.shows("Hold notes"));
+        gui.frame(vec![key_event(egui::Key::A, true)]);
+        assert_eq!(gui.app.song.keyboard.strikes, [0; KEYS]);
     }
 
     #[test]
@@ -931,10 +1419,17 @@ mod tests {
     #[test]
     fn export_menu_selects_channels() {
         let mut gui = Gui::new();
+        gui.click("+ Add channel");
         gui.click("💾 Export WAV…");
         gui.click("3: Trumpet");
         gui.click("1: Bass guitar"); // still open after the first tick
-        assert_eq!(gui.app.export_channels, Some([false, true, true, false, false, false]));
+        let ticked = |gui: &Gui| gui.app.export_channels.map(|c| c[..4].to_vec());
+        assert_eq!(ticked(&gui), Some(vec![false, true, false, false]));
+        gui.app.remove_channel(0);
+        assert_eq!(ticked(&gui), Some(vec![true, false, false, false]), "ticks follow channels");
+        gui.settle();
+        gui.click("All");
+        assert_eq!(ticked(&gui), Some(vec![true, true, false, false]));
         gui.click("Same as playing");
         assert_eq!(gui.app.export_channels, None);
         assert!(gui.shows("Save as…"));
@@ -944,8 +1439,8 @@ mod tests {
     fn choosing_an_instrument_changes_the_sound() {
         let mut gui = Gui::new();
         gui.click("Bass guitar");
-        gui.click("Electric piano");
-        assert_eq!(preset_name(&gui.app.song.channels[0].sound), "Electric piano");
+        gui.click("Violin");
+        assert_eq!(preset_name(&gui.app.song.channels[0].sound), "Violin");
         gui.click("Saw");
         assert!(gui.shows("Custom"));
     }

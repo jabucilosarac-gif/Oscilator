@@ -1,7 +1,7 @@
 # Oscilator
 
-A small live music tool in Rust: six oscillator channels, each with its own 16-step rhythm,
-mixed together and editable while they play.
+A small live music tool in Rust: up to 16 oscillator channels, each with its own 16-step rhythm,
+mixed together and editable while they play, plus a piano keyboard to play along.
 
 The original request: an audio oscillator in Rust with sine, square, saw and triangle waveforms,
 frequency control, easy rhythm, a console to play several at once, help with staying in key and
@@ -28,6 +28,7 @@ another computer. **Update it whenever a feature, decision or known issue change
 | `cargo run` | Start the app. Already optimized (`opt-level = 2` in the dev profile) |
 | `cargo test` | Run all tests; takes under a second once compiled |
 | `cargo test speed -- --ignored --nocapture` | Measure engine speed |
+| `cargo test sound_card -- --ignored --nocapture` | Play and record a second on the real sound card |
 | `cargo clippy --all-targets` | Linter; currently no warnings |
 
 The app has only been run on Windows 11.
@@ -48,7 +49,8 @@ together with the workflow file, and GitHub did not start a build until it was p
 | `src/sound.rs` | Waveforms, `Sound` settings, instrument `PRESETS`, plucked string |
 | `src/music.rs` | Notes, scales, evenly spread rhythms, random numbers |
 | `src/audio.rs` | Sound card output (cpal) |
-| `src/wav.rs` | WAV export |
+| `src/record.rs` | Live recording |
+| `src/wav.rs` | WAV files and export |
 
 How it fits together:
 
@@ -70,8 +72,14 @@ Common changes:
 
 ## Features
 
-- 6 channels with on/off, solo, volume, instrument and waveform. Keys: Space = play/stop,
-  1-6 = channels.
+- Starts with 2 channels; "+ Add channel" and "Remove…" change that, from 1 to 16. Each has on/off,
+  solo, volume, instrument and waveform. Keys: Space = play/stop, 1-9 = channels.
+- Piano keyboard of 24 keys (two octaves) at the bottom, with its own instrument, waveform, volume
+  and sound settings. Played with the mouse or the keys A S D F G H J K L (white) and W E T Y U O P
+  (black), Shift = an octave higher. Several at once, also while the rhythm is stopped. Octave
+  buttons, "Hold notes", can be hidden.
+- "Record" captures everything heard (rhythm, keyboard, live changes) until stopped, then asks where
+  to save the WAV. An unsaved recording stays until it is saved or discarded.
 - Waveforms: Sine, Square, Saw, Triangle, Organ, Bell, Pluck. 18 instrument presets,
   four of them drums.
 - Base note by slider, +/- buttons or list. "Stay in key" snaps to one of 7 scales in any key.
@@ -84,6 +92,18 @@ Common changes:
 
 ## Decisions worth knowing
 
+- **Recording copies what goes to the sound card,** at its sample rate. The audio thread writes into a
+  ring buffer without locks, and a separate thread empties it, so a minimized window doesn't matter.
+  Reconnecting audio ends the recording, because the sample rate may change.
+- **Channels live in a fixed array** (`MAX_CHANNELS`, the first `count` in use), so `Song` stays
+  `Copy`. Removing one shifts the rest; `Channel::id` lets voices, colors and open menus follow
+  their channel.
+- **The keyboard counts presses** (`Keyboard::strikes`) besides storing which keys are held, so a tap
+  shorter than one audio block still sounds.
+- **The keyboard plays exactly the key pressed,** even with "Stay in key"; green dots mark the notes
+  in key. It is not part of the WAV export, but it is recorded.
+- **Piano keys go by position, not letter,** so they work on QWERTZ and Cyrillic layouts. The labels
+  are the English ones (Y and Z are swapped on QWERTZ).
 - **Drum, Snare and HiHat waveforms have no buttons;** they are chosen as instruments, to keep the
   channel row short.
 - **Plucked instruments, drums and Bell sounds fade even when held,** and are struck again at the start of
@@ -103,8 +123,11 @@ Common changes:
   built on GitHub instead. Don't try to get
   around the antivirus; the user or their administrator has to allow it. `cargo run` works.
 - The published `.exe` is not signed, so Windows may warn about an unknown publisher.
+- A removed channel cannot be brought back.
+- A recording is kept in memory (about 6 MB a minute) and is lost if the app closes before saving.
 - Songs cannot be saved or loaded; everything is lost when the app closes.
-- The file name window of the WAV export has not been tested automatically.
+- The file name window has no automatic test. Opening and cancelling it was checked by hand
+  (2026-12-21); saving through it was not.
 - Switching a held "Continuous tone" to a plucked instrument is silent until the next bar starts.
 
 ## History
@@ -122,11 +145,18 @@ All on 2026-12-21:
 5. **Published** on GitHub; added `README.md` (for visitors; keep it in step with the features)
    and release v0.1.0.
 6. **Drums and selecting several steps** (release v0.2.0). Channel 4 now starts as a kick drum.
+7. **Adding and removing channels, the piano keyboard, and live recording**
+   (not released yet).
+8. **Second review:** silent voices are skipped (two channels: from 141x to about 315x real time) and a
+   change recalculates only the channels it affects (a key press: from 12 to 1 microsecond). The very
+   first note no longer fades in, which made the first hit of every export slightly soft. Otherwise
+   the sound is the same: compared over a minute of random changes.
 
 ## Ideas for next
 
 Suggestions, not requested by the user yet:
 
 - Save and load songs.
+- Record the keyboard into a channel's steps.
 - Patterns longer than one bar.
 - One WAV file per channel in a single export.

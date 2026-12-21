@@ -4,8 +4,10 @@ use crate::music::{SCALES, freq_to_midi, midi_to_freq, next_random};
 use crate::sound::{PRESETS, PluckedString, Sound, Waveform};
 use std::f32::consts::TAU;
 
-pub const CHANNELS: usize = 6;
+pub const MAX_CHANNELS: usize = 16;
 pub const STEPS: usize = 16;
+/// Keys of the piano keyboard: two octaves.
+pub const KEYS: usize = 24;
 pub const MIN_FREQ: f32 = 30.0;
 pub const MAX_FREQ: f32 = 4000.0;
 
@@ -13,6 +15,18 @@ const VIBRATO_HZ: f32 = 5.5;
 /// How far above its note a drum starts, and how long the drop takes in seconds.
 const DRUM_DROP: f32 = 3.0;
 const DRUM_DROP_TIME: f32 = 0.08;
+/// A key sounds at least this long, in seconds, however quickly it is tapped.
+const SHORTEST_TAP: f32 = 0.05;
+
+/// Instrument, base note and volume of new channels, in turn.
+const STARTERS: [(&str, f32, f32); 6] = [
+    ("Bass guitar", 55.0, 0.8),
+    ("Guitar", 220.0, 0.6),
+    ("Trumpet", 440.0, 0.4),
+    ("Kick drum", 55.0, 0.9),
+    ("Music box", 880.0, 0.4),
+    ("Violin", 329.63, 0.4),
+];
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Step {
@@ -25,6 +39,8 @@ pub struct Step {
 
 #[derive(Clone, Copy, PartialEq)]
 pub struct Channel {
+    /// Stays with the channel when others are removed; unique within a song.
+    pub id: usize,
     pub on: bool,
     pub solo: bool,
     pub sound: Sound,
@@ -35,7 +51,18 @@ pub struct Channel {
     pub steps: [Step; STEPS],
 }
 
+fn preset(name: &str) -> Sound {
+    PRESETS.iter().find(|(n, _)| *n == name).unwrap().1
+}
+
 impl Channel {
+    fn new(id: usize, starter: usize) -> Self {
+        let (name, freq, volume) = STARTERS[starter % STARTERS.len()];
+        let steps = [Step { on: false, degree: 0, join: false }; STEPS];
+        let sound = preset(name);
+        Channel { id, on: false, solo: false, sound, freq, volume, hold: false, steps }
+    }
+
     /// Whether step `i` is held into the next one. The last step joins to the first.
     pub fn joined(&self, i: usize) -> bool {
         self.steps[i].on && self.steps[i].join && self.steps[(i + 1) % STEPS].on
@@ -71,10 +98,52 @@ pub struct Song {
     pub root: usize,
     pub scale: usize,
     pub snap: bool,
-    pub channels: [Channel; CHANNELS],
+    /// How many of `channels` are in use. The rest are always off.
+    pub count: usize,
+    pub channels: [Channel; MAX_CHANNELS],
+    pub keyboard: Keyboard,
+}
+
+/// The piano keyboard, played live and independent of the rhythm.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Keyboard {
+    pub sound: Sound,
+    pub volume: f32,
+    /// MIDI note of the leftmost key, always a C.
+    pub lowest: i32,
+    /// One bit per key that is held down.
+    pub held: u32,
+    /// Counts the presses of each key, so that even the quickest tap is noticed.
+    pub strikes: [u8; KEYS],
+}
+
+impl Keyboard {
+    pub fn is_held(&self, key: usize) -> bool {
+        self.held & (1 << key) != 0
+    }
+
+    pub fn freq(&self, key: usize) -> f32 {
+        midi_to_freq((self.lowest + key as i32) as f32)
+    }
 }
 
 impl Song {
+    /// Adds an empty channel. Each comes with a different instrument, for variety.
+    pub fn add_channel(&mut self) {
+        if self.count < MAX_CHANNELS {
+            let id = self.channels[self.count].id;
+            self.channels[self.count] = Channel { on: true, ..Channel::new(id, self.count) };
+            self.count += 1;
+        }
+    }
+
+    pub fn remove_channel(&mut self, channel: usize) {
+        // The removed one ends up just past the others and keeps its sound while it fades out.
+        self.channels[channel..self.count].rotate_left(1);
+        self.count -= 1;
+        self.channels[self.count].on = false;
+    }
+
     /// The channel's audible frequency, shifted by `degree` scale degrees.
     pub fn freq(&self, channel: usize, degree: i32) -> f32 {
         let scale = &SCALES[self.scale];
@@ -97,15 +166,7 @@ impl Song {
 
 impl Default for Song {
     fn default() -> Self {
-        let channel = |on, preset: &str, freq, volume, pattern: &[(usize, i32)]| {
-            let mut steps = [Step { on: false, degree: 0, join: false }; STEPS];
-            for &(i, degree) in pattern {
-                steps[i] = Step { on: true, degree, join: false };
-            }
-            let sound = PRESETS.iter().find(|(name, _)| *name == preset).unwrap().1;
-            Channel { on, solo: false, sound, freq, volume, hold: false, steps }
-        };
-        Song {
+        let mut song = Song {
             playing: false,
             bpm: 110.0,
             swing: 0.0,
@@ -113,17 +174,27 @@ impl Default for Song {
             root: 9,
             scale: 0,
             snap: true,
-            channels: [
-                channel(true, "Bass guitar", 55.0, 0.8,
-                    &[(0, 0), (3, 0), (6, 2), (8, 0), (11, 3), (14, 1)]),
-                channel(true, "Guitar", 220.0, 0.6,
-                    &[(0, 0), (2, 2), (4, 3), (7, 1), (10, 4), (12, 3), (14, 2)]),
-                channel(false, "Trumpet", 440.0, 0.4, &[(2, 0), (6, 0), (10, 2), (14, 1)]),
-                channel(false, "Kick drum", 55.0, 0.9, &[(0, 0), (4, 0), (8, 0), (12, 0)]),
-                channel(false, "Music box", 880.0, 0.4, &[(0, 0), (6, 3), (12, 2)]),
-                channel(false, "Violin", 329.63, 0.4, &[(0, 0), (8, 1)]),
-            ],
+            count: 0,
+            channels: std::array::from_fn(|i| Channel::new(i, i)),
+            keyboard: Keyboard {
+                sound: preset("Electric piano"),
+                volume: 0.6,
+                lowest: 48,
+                held: 0,
+                strikes: [0; KEYS],
+            },
+        };
+        let patterns: [&[(usize, i32)]; 2] = [
+            &[(0, 0), (3, 0), (6, 2), (8, 0), (11, 3), (14, 1)],
+            &[(0, 0), (2, 2), (4, 3), (7, 1), (10, 4), (12, 3), (14, 2)],
+        ];
+        for (ch, pattern) in patterns.into_iter().enumerate() {
+            song.add_channel();
+            for &(i, degree) in pattern {
+                song.channels[ch].steps[i] = Step { on: true, degree, join: false };
+            }
         }
+        song
     }
 }
 
@@ -140,7 +211,19 @@ fn ease(seconds: f32, sample_rate: f32) -> f32 {
     1.0 - (-4.6 / (seconds * sample_rate)).exp()
 }
 
+/// Values every voice needs for a sample.
+#[derive(Clone, Copy)]
+struct Common {
+    sample_rate: f32,
+    glide: f32,
+    drum_drop: f32,
+    /// Current position of the vibrato swing, -1..1.
+    vibrato: f32,
+}
+
 struct Voice {
+    /// The channel this voice plays; see `Channel::id`. Not used by the keyboard.
+    id: usize,
     phase: f32,
     freq: f32,
     env: f32,
@@ -157,50 +240,167 @@ struct Voice {
     last_noise: f32,
 }
 
+impl Voice {
+    fn new(id: usize) -> Self {
+        Voice {
+            id,
+            phase: 0.0,
+            freq: 0.0,
+            env: 0.0,
+            volume: 0.0,
+            attacking: false,
+            step: None,
+            filter: [0.0; 2],
+            string: PluckedString::new(),
+            drop: 0.0,
+            random: 0x2545_F491,
+            last_noise: 0.0,
+        }
+    }
+
+    /// Whether `next` can be skipped, because the voice has faded out and gets no new note.
+    fn is_idle(&self, note: Option<(f32, bool)>) -> bool {
+        note.is_none() && self.env == 0.0
+    }
+
+    /// The next sample. `note` is the frequency to play and whether to strike it anew,
+    /// or `None` to let the voice fade out.
+    #[inline]
+    fn next(
+        &mut self,
+        note: Option<(f32, bool)>,
+        s: &Sound,
+        rates: &Rates,
+        volume: f32,
+        common: &Common,
+    ) -> f32 {
+        let sr = common.sample_rate;
+        let plucked = s.waveform == Waveform::Pluck;
+        let drum = s.waveform.is_drum();
+        if let Some((target, new_note)) = note {
+            if self.env == 0.0 {
+                self.volume = volume;
+                self.filter = [0.0; 2];
+            }
+            if self.env < 0.001 || (new_note && (plucked || drum)) {
+                self.freq = target;
+            } else {
+                self.freq += (target - self.freq) * common.glide;
+            }
+            if new_note {
+                self.attacking = true;
+                if plucked {
+                    self.string.pluck(sr / self.freq, s.tone);
+                }
+                if drum {
+                    (self.drop, self.phase) = (1.0, 0.0);
+                }
+            }
+            if self.attacking {
+                self.env += (1.0 - self.env) * rates.attack;
+                self.attacking = self.env < 0.99;
+            } else {
+                // A string decays by itself, so its envelope stays open.
+                let sustain = if plucked { 1.0 } else { s.sustain };
+                self.env += (sustain - self.env) * rates.decay;
+            }
+        } else {
+            if self.env <= 0.0001 {
+                self.env = 0.0;
+                return 0.0;
+            }
+            self.env -= self.env * rates.release;
+        }
+        self.volume += (volume - self.volume) * common.glide;
+
+        // Full vibrato is about half a semitone each way.
+        let mut freq = self.freq * (1.0 + 0.03 * s.vibrato * common.vibrato);
+        let mut noise = 0.0;
+        if drum {
+            freq *= 1.0 + DRUM_DROP * self.drop;
+            self.drop -= self.drop * common.drum_drop;
+            // The difference of neighbouring random values keeps only the bright part.
+            let white = next_random(&mut self.random) as f32 / u32::MAX as f32 * 2.0 - 1.0;
+            noise = 0.5 * (white - self.last_noise);
+            self.last_noise = white;
+        }
+        let dt = freq / sr;
+        let sample = if plucked {
+            // Fades by 60 dB (ln 1000 = 6.9078) over `decay` seconds.
+            let loss = (-6.9078 / (freq * s.decay)).exp();
+            self.string.next(sr / freq, loss)
+        } else {
+            let raw = s.waveform.sample(self.phase, dt, self.env, noise);
+            if s.tone < 1.0 {
+                // The filter opens with the envelope: louder is brighter, as on real instruments.
+                // It never closes all the way, since that would drag the pitch flat.
+                let cutoff = freq * (2.0 + 40.0 * s.tone * s.tone * self.env);
+                let k = 1.0 - (-TAU * cutoff / sr).exp();
+                self.filter[0] += (raw - self.filter[0]) * k;
+                self.filter[1] += (self.filter[0] - self.filter[1]) * k;
+                self.filter[1]
+            } else {
+                self.filter = [raw; 2];
+                raw
+            }
+        };
+        self.phase = (self.phase + dt).fract();
+        sample * self.env * self.volume
+    }
+}
+
 pub struct Engine {
-    sample_rate: f32,
     song: Song,
     // Derived from `song` whenever it changes, so that `next_sample` stays cheap.
-    freqs: [[f32; STEPS]; CHANNELS],
-    audible: [bool; CHANNELS],
-    rates: [Rates; CHANNELS],
-    glide: f32,
-    drum_drop: f32,
-    voices: [Voice; CHANNELS],
+    freqs: [[f32; STEPS]; MAX_CHANNELS],
+    audible: [bool; MAX_CHANNELS],
+    rates: [Rates; MAX_CHANNELS],
+    key_rates: Rates,
+    common: Common,
+    voices: [Voice; MAX_CHANNELS],
+    key_voices: [Voice; KEYS],
+    key_notes: [KeyNote; KEYS],
     /// Position in the bar, in steps [0, STEPS).
     position: f64,
     master: f32,
     vibrato: f32,
 }
 
+/// What a key of the keyboard is playing.
+#[derive(Clone, Copy, Default)]
+struct KeyNote {
+    freq: f32,
+    /// Struck since the last sample.
+    new: bool,
+    /// Samples for which the note sounds even if the key is already released.
+    minimum: u32,
+}
+
 impl Engine {
     pub fn new(sample_rate: f32, song: Song) -> Self {
         let mut engine = Engine {
-            sample_rate,
             song,
-            freqs: [[0.0; STEPS]; CHANNELS],
-            audible: [false; CHANNELS],
-            rates: [Rates::default(); CHANNELS],
-            glide: ease(0.02, sample_rate),
-            drum_drop: ease(DRUM_DROP_TIME, sample_rate),
-            voices: std::array::from_fn(|_| Voice {
-                phase: 0.0,
-                freq: 0.0,
-                env: 0.0,
-                volume: 0.0,
-                attacking: false,
-                step: None,
-                filter: [0.0; 2],
-                string: PluckedString::new(),
-                drop: 0.0,
-                random: 0x2545_F491,
-                last_noise: 0.0,
-            }),
+            freqs: [[0.0; STEPS]; MAX_CHANNELS],
+            audible: [false; MAX_CHANNELS],
+            rates: [Rates::default(); MAX_CHANNELS],
+            key_rates: Rates::default(),
+            common: Common {
+                sample_rate,
+                glide: ease(0.02, sample_rate),
+                drum_drop: ease(DRUM_DROP_TIME, sample_rate),
+                vibrato: 0.0,
+            },
+            voices: std::array::from_fn(|ch| Voice::new(song.channels[ch].id)),
+            key_voices: std::array::from_fn(Voice::new),
+            key_notes: [KeyNote::default(); KEYS],
             position: 0.0,
             master: song.master,
             vibrato: 0.0,
         };
-        engine.apply_song();
+        for key in (0..KEYS).filter(|key| song.keyboard.is_held(*key)) {
+            engine.strike(key);
+        }
+        engine.apply_song(None);
         engine
     }
 
@@ -211,23 +411,51 @@ impl Engine {
         if song.playing && !self.song.playing {
             self.position = 0.0;
         }
-        self.song = song;
-        self.apply_song();
+        // Removing a channel moves the ones after it; their voices move along.
+        for (ch, channel) in song.channels.iter().enumerate() {
+            if let Some(from) = self.voices.iter().position(|v| v.id == channel.id) {
+                self.voices.swap(ch, from);
+            }
+        }
+        let before = std::mem::replace(&mut self.song, song);
+        for key in 0..KEYS {
+            if song.keyboard.strikes[key] != before.keyboard.strikes[key] {
+                self.strike(key);
+            }
+        }
+        self.apply_song(Some(&before));
     }
 
-    fn apply_song(&mut self) {
+    fn strike(&mut self, key: usize) {
+        let sample_rate = self.common.sample_rate;
+        self.key_notes[key] = KeyNote {
+            freq: self.song.keyboard.freq(key).min(sample_rate * 0.45),
+            new: true,
+            minimum: (SHORTEST_TAP * sample_rate) as u32,
+        };
+    }
+
+    /// Recalculates what depends on the song, but only for the channels that differ from `before`.
+    fn apply_song(&mut self, before: Option<&Song>) {
         let song = &self.song;
-        for ch in 0..CHANNELS {
+        let sample_rate = self.common.sample_rate;
+        let rates = |sound: &Sound| Rates {
+            attack: ease(sound.attack, sample_rate),
+            decay: ease(sound.decay, sample_rate),
+            release: ease(sound.release, sample_rate),
+        };
+        self.key_rates = rates(&song.keyboard.sound);
+        let key = |song: &Song| (song.root, song.scale, song.snap);
+        let before = before.filter(|before| key(before) == key(song));
+        for (ch, c) in song.channels.iter().enumerate() {
             self.audible[ch] = song.audible(ch);
-            let c = &song.channels[ch];
-            self.rates[ch] = Rates {
-                attack: ease(c.sound.attack, self.sample_rate),
-                decay: ease(c.sound.decay, self.sample_rate),
-                release: ease(c.sound.release, self.sample_rate),
-            };
+            if before.is_some_and(|before| before.channels[ch] == *c) {
+                continue;
+            }
+            self.rates[ch] = rates(&c.sound);
             for (freq, step) in self.freqs[ch].iter_mut().zip(&c.steps) {
                 let degree = if c.hold { 0 } else { step.degree };
-                *freq = song.freq(ch, degree).clamp(1.0, self.sample_rate * 0.45);
+                *freq = song.freq(ch, degree).clamp(1.0, sample_rate * 0.45);
             }
         }
     }
@@ -252,28 +480,22 @@ impl Engine {
 
     /// True once every note has completely faded out.
     pub fn is_silent(&self) -> bool {
-        self.voices.iter().all(|v| v.env == 0.0)
+        self.voices.iter().chain(&self.key_voices).all(|v| v.is_idle(None))
     }
 
     pub fn next_sample(&mut self) -> f32 {
-        let sr = self.sample_rate;
-        let glide = self.glide;
         let (step, progress) = self.step();
-        let vibrato = (self.vibrato * TAU).sin();
-        self.vibrato = (self.vibrato + VIBRATO_HZ / sr).fract();
+        self.common.vibrato = (self.vibrato * TAU).sin();
+        self.vibrato = (self.vibrato + VIBRATO_HZ / self.common.sample_rate).fract();
 
         let mut mix = 0.0;
         for (ch, voice) in self.voices.iter_mut().enumerate() {
             let c = &self.song.channels[ch];
             let s = &c.sound;
-            let rates = &self.rates[ch];
-            let plucked = s.waveform == Waveform::Pluck;
-            let drum = s.waveform.is_drum();
             let gate = self.song.playing
                 && self.audible[ch]
                 && (c.hold || (c.steps[step].on && (progress < s.length || c.joined(step))));
-            if gate {
-                let target = self.freqs[ch][step];
+            let note = gate.then(|| {
                 let new_note = match voice.step {
                     None => true,
                     Some(old) => {
@@ -282,82 +504,34 @@ impl Engine {
                         old != step && (!held || (step == 0 && s.fades_out()))
                     }
                 };
-                voice.step = Some(step);
-                if voice.env < 0.001 || (new_note && (plucked || drum)) {
-                    voice.freq = target;
-                } else {
-                    voice.freq += (target - voice.freq) * glide;
-                }
-                if new_note {
-                    voice.attacking = true;
-                    if plucked {
-                        voice.string.pluck(sr / voice.freq, s.tone);
-                    }
-                    if drum {
-                        (voice.drop, voice.phase) = (1.0, 0.0);
-                    }
-                }
-                if voice.attacking {
-                    voice.env += (1.0 - voice.env) * rates.attack;
-                    voice.attacking = voice.env < 0.99;
-                } else {
-                    // A string decays by itself, so its envelope stays open.
-                    let sustain = if plucked { 1.0 } else { s.sustain };
-                    voice.env += (sustain - voice.env) * rates.decay;
-                }
-            } else {
-                voice.step = None;
-                if voice.env <= 0.0001 {
-                    voice.env = 0.0;
-                    voice.volume = c.volume;
-                    voice.filter = [0.0; 2];
-                    continue;
-                }
-                voice.env -= voice.env * rates.release;
+                (self.freqs[ch][step], new_note)
+            });
+            voice.step = gate.then_some(step);
+            if voice.is_idle(note) {
+                continue;
             }
-            voice.volume += (c.volume - voice.volume) * glide;
+            mix += voice.next(note, s, &self.rates[ch], c.volume, &self.common);
+        }
 
-            // Full vibrato is about half a semitone each way.
-            let mut freq = voice.freq * (1.0 + 0.03 * s.vibrato * vibrato);
-            let mut noise = 0.0;
-            if drum {
-                freq *= 1.0 + DRUM_DROP * voice.drop;
-                voice.drop -= voice.drop * self.drum_drop;
-                // The difference of neighbouring random values keeps only the bright part.
-                let white = next_random(&mut voice.random) as f32 / u32::MAX as f32 * 2.0 - 1.0;
-                noise = 0.5 * (white - voice.last_noise);
-                voice.last_noise = white;
+        let keyboard = &self.song.keyboard;
+        for (key, voice) in self.key_voices.iter_mut().enumerate() {
+            let state = &mut self.key_notes[key];
+            let sounding = keyboard.is_held(key) || state.minimum > 0;
+            let note = sounding.then_some((state.freq, state.new));
+            if voice.is_idle(note) {
+                continue;
             }
-            let dt = freq / sr;
-            let sample = if plucked {
-                // Fades by 60 dB (ln 1000 = 6.9078) over `decay` seconds.
-                let loss = (-6.9078 / (freq * s.decay)).exp();
-                voice.string.next(sr / freq, loss)
-            } else {
-                let raw = s.waveform.sample(voice.phase, dt, voice.env, noise);
-                if s.tone < 1.0 {
-                    // The filter opens with the envelope: louder is brighter, as on real instruments.
-                    // It never closes all the way, since that would drag the pitch flat.
-                    let cutoff = freq * (2.0 + 40.0 * s.tone * s.tone * voice.env);
-                    let k = 1.0 - (-TAU * cutoff / sr).exp();
-                    voice.filter[0] += (raw - voice.filter[0]) * k;
-                    voice.filter[1] += (voice.filter[0] - voice.filter[1]) * k;
-                    voice.filter[1]
-                } else {
-                    voice.filter = [raw; 2];
-                    raw
-                }
-            };
-            mix += sample * voice.env * voice.volume;
-            voice.phase = (voice.phase + dt).fract();
+            state.new = false;
+            state.minimum = state.minimum.saturating_sub(1);
+            mix += voice.next(note, &keyboard.sound, &self.key_rates, keyboard.volume, &self.common);
         }
 
         if self.song.playing {
             // A step is a sixteenth note: 4 steps per beat.
-            self.position += self.song.bpm as f64 * 4.0 / 60.0 / sr as f64;
+            self.position += self.song.bpm as f64 * 4.0 / 60.0 / self.common.sample_rate as f64;
             self.position %= STEPS as f64;
         }
-        self.master += (self.song.master - self.master) * glide;
+        self.master += (self.song.master - self.master) * self.common.glide;
         // tanh gently limits the output when many channels play at once.
         (mix * self.master).tanh()
     }
@@ -507,26 +681,46 @@ mod tests {
         }
     }
 
-    /// Prints how much faster than real time the engine runs with every channel sounding:
+    /// Prints how much faster than real time the engine runs, and how long a change takes:
     /// `cargo test speed -- --ignored --nocapture`
     #[test]
     #[ignore]
     fn speed() {
-        let mut song = Song { playing: true, ..Song::default() };
-        for c in &mut song.channels {
-            (c.on, c.hold) = (true, true);
+        let start_song = Song { playing: true, ..Song::default() };
+        let mut everything = start_song;
+        while everything.count < MAX_CHANNELS {
+            everything.add_channel();
         }
+        everything.channels.iter_mut().for_each(|c| c.hold = true);
+        let mut keys = start_song;
+        keys.keyboard.held = (1 << KEYS) - 1;
+        for (name, song) in [
+            ("two channels", start_song),
+            ("two channels and all keys", keys),
+            ("all channels", everything),
+        ] {
+            // The best of several runs is the least disturbed by other programs.
+            let best = (0..5).map(|_| {
+                let mut engine = Engine::new(SR, song);
+                let start = std::time::Instant::now();
+                for _ in 0..1000 {
+                    engine.set_song(song); // as the audio callback does, every 10 ms
+                    for _ in 0..480 {
+                        std::hint::black_box(engine.next_sample());
+                    }
+                }
+                10.0 / start.elapsed().as_secs_f32()
+            });
+            println!("{name}: {:.0}x real time", best.fold(0.0, f32::max));
+        }
+        let mut song = everything;
         let mut engine = Engine::new(SR, song);
         let start = std::time::Instant::now();
-        let mut sum = 0.0;
-        for _ in 0..60 * 100 {
-            engine.set_song(song); // as the audio callback does, every 10 ms
-            for _ in 0..480 {
-                sum += engine.next_sample();
-            }
+        for _ in 0..10000 {
+            song.keyboard.strikes[0] = song.keyboard.strikes[0].wrapping_add(1);
+            engine.set_song(song);
         }
-        std::hint::black_box(sum);
-        println!("{:.0}x real time", 60.0 / start.elapsed().as_secs_f32());
+        println!("key press: {:.1} us", start.elapsed().as_secs_f32() * 100.0);
     }
 
     #[test]
@@ -540,6 +734,76 @@ mod tests {
                 let crossings = |s: &[f32]| s.windows(2).filter(|w| w[0] * w[1] < 0.0).count();
                 assert!(crossings(&out[..2400]) > crossings(&out[9600..12000]), "{name}");
             }
+        }
+    }
+
+    #[test]
+    fn keyboard_plays_chords_without_the_rhythm() {
+        let mut song = Song::default(); // not playing
+        song.keyboard.sound = plain(Waveform::Sine);
+        let mut engine = Engine::new(SR, song);
+        let run = |engine: &mut Engine, samples: usize| -> Vec<f32> {
+            (0..samples).map(|_| engine.next_sample()).collect()
+        };
+        let peak = |s: &[f32]| s.iter().fold(0f32, |m, s| m.max(s.abs()));
+        assert_eq!(peak(&run(&mut engine, 1000)), 0.0);
+
+        let press = |song: &mut Song, key: usize| {
+            song.keyboard.held |= 1 << key;
+            song.keyboard.strikes[key] += 1;
+        };
+        press(&mut song, 21); // A4
+        engine.set_song(song);
+        let out = run(&mut engine, 24000);
+        assert!((period(&out[4800..], SR / 440.0) - SR / 440.0).abs() < 0.3);
+        let one = peak(&out[12000..]);
+        press(&mut song, 14);
+        engine.set_song(song);
+        assert!(peak(&run(&mut engine, 24000)[12000..]) > 1.3 * one, "two notes at once");
+
+        song.keyboard.held = 0;
+        engine.set_song(song);
+        run(&mut engine, 24000);
+        assert!(engine.is_silent());
+
+        // A tap that was over before the engine could see the key held.
+        song.keyboard.strikes[3] += 1;
+        engine.set_song(song);
+        assert!(peak(&run(&mut engine, 2400)) > 0.1);
+        run(&mut engine, 24000);
+        assert!(engine.is_silent());
+    }
+
+    #[test]
+    fn removing_a_channel_leaves_the_others_playing_on() {
+        let mut song = one_channel(plain(Waveform::Sine), 440.0);
+        song.add_channel();
+        song.channels[2] = Channel { id: song.channels[2].id, ..song.channels[0] };
+        song.channels[0].on = false;
+        let mut before = Engine::new(SR, song);
+        let mut after = Engine::new(SR, song);
+        for _ in 0..10000 {
+            assert_eq!(before.next_sample(), after.next_sample());
+        }
+        song.remove_channel(0);
+        assert_eq!(song.count, 2);
+        after.set_song(song);
+        for _ in 0..10000 {
+            assert_eq!(before.next_sample(), after.next_sample());
+        }
+    }
+
+    #[test]
+    fn the_first_hit_is_as_loud_as_the_others() {
+        let kick = preset("Kick drum");
+        let mut song = one_channel(Sound { decay: 0.1, release: 0.05, ..kick }, 55.0);
+        song.bpm = 120.0;
+        song.channels[0].hold = false;
+        song.channels[0].steps =
+            std::array::from_fn(|i| Step { on: i % 8 == 0, degree: 0, join: false });
+        let out = render(song, 2.0);
+        for (first, second) in out[..2400].iter().zip(&out[48000..]) {
+            assert!((first - second).abs() < 0.02, "{first} {second}");
         }
     }
 
