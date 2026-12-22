@@ -42,9 +42,8 @@ Raise `version` in `Cargo.toml`, commit and push, then push a matching tag (`v0.
 takes about 6 minutes. The README link always points to the latest release. The first tag was pushed
 together with the workflow file, and GitHub did not start a build until it was pushed again.
 
-The user wants only the latest release on GitHub (decided 2026-12-22, at v0.5.0): once a new one
-is published, delete the older releases and their tags. That needs the GitHub CLI (`gh`) or the
-website; git alone cannot delete a release.
+The GitHub CLI is installed (`C:\Program Files\GitHub CLI\gh.exe`, 2026-12-22) but not logged in.
+Deleting old releases was considered at v0.5.0 and dropped; all releases stay.
 
 ## Code map
 
@@ -180,8 +179,8 @@ On 2026-12-22:
    upper octave, and the piano lost its top key (B), so it ends on A#. Switching a held tone to a
    plucked instrument or a drum now strikes it at once (it used to be silent until the next bar).
    Long lines shortened.
-10. **Effects** (release v0.5.0, the only one kept on GitHub): distortion, wah, chorus, delay and
-    reverb for each channel and the keyboard, in a window of their own.
+10. **Effects** (release v0.5.0): distortion, wah, chorus, delay and reverb for each channel and
+    the keyboard, in a window of their own.
 
 ## Ideas for next
 

@@ -26,8 +26,8 @@ instrument, play together, and you can change everything while they do.
 **[Download Oscilator.exe](https://github.com/jabucilosarac-gif/Oscilator/releases/latest/download/Oscilator.exe)**
 for 64-bit Windows, and run it. There is nothing to install.
 
-Windows may warn about an unknown publisher, because the file isn't signed. Only the latest version
-is kept on the [releases page](https://github.com/jabucilosarac-gif/Oscilator/releases).
+Windows may warn about an unknown publisher, because the file isn't signed. All versions are on the
+[releases page](https://github.com/jabucilosarac-gif/Oscilator/releases).
 
 ## Building it yourself
 
