@@ -39,9 +39,9 @@ const NUMBERS: [egui::Key; 9] = {
 
 /// The computer keys that play the piano, from its leftmost key. They are laid out like a piano:
 /// white keys on the row of A, black ones above. Shift reaches the rest, an octave higher.
-const PIANO_KEYS: [egui::Key; 16] = {
+const PIANO_KEYS: [egui::Key; 20] = {
     use egui::Key::*;
-    [A, W, S, E, D, F, T, G, Y, H, U, J, K, O, L, P]
+    [A, W, S, E, D, F, T, G, Y, H, U, J, K, O, L, P, Semicolon, Quote, CloseBracket, Backslash]
 };
 
 const RHYTHMS: [(&str, &[usize]); 6] = [
@@ -313,7 +313,7 @@ impl App {
             let record = RichText::new("● Record").color(Color32::from_rgb(240, 110, 110));
             let record = ui
                 .add_enabled(connected, egui::Button::new(record))
-                .on_hover_text("Record everything you hear, including the keyboard and live changes")
+                .on_hover_text("Record everything you hear, including the keyboard and changes")
                 .on_disabled_hover_text("Audio is not working");
             if record.clicked() {
                 self.recorder = Some(Recorder::start(self.shared.tap.clone()));
@@ -412,17 +412,16 @@ impl App {
             ui.separator();
             self.export_menu(ui, frame);
             self.recording(ui, frame);
+            let message = |ui: &mut egui::Ui, text: &str, color| {
+                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+            };
             match &*self.saving.lock().unwrap() {
                 Saving::Idle => {}
                 Saving::Running => {
                     ui.spinner();
                 }
-                Saving::Done(text) => {
-                    ui.add(egui::Label::new(RichText::new(text).color(Color32::LIGHT_GREEN)).truncate());
-                }
-                Saving::Failed(text) => {
-                    ui.add(egui::Label::new(RichText::new(text).color(Color32::LIGHT_RED)).truncate());
-                }
+                Saving::Done(text) => message(ui, text, Color32::LIGHT_GREEN),
+                Saving::Failed(text) => message(ui, text, Color32::LIGHT_RED),
             }
         });
         ui.weak(
@@ -524,8 +523,8 @@ impl App {
                 // The bar still starts on the base note, to give the melody an anchor.
                 c.separate_notes();
                 c.steps[0].degree = 0;
-                for i in 1..STEPS {
-                    self.song.channels[ch].steps[i].degree = (next_random(&mut self.random) % 8) as i32;
+                for step in &mut c.steps[1..] {
+                    step.degree = (next_random(&mut self.random) % 8) as i32;
                 }
             }
             ui.separator();
@@ -536,7 +535,8 @@ impl App {
                 }
             } else {
                 let mut edit = None;
-                ui.menu_button(format!("Set note ({count})…"), |ui| edit = self.step_menu(ui, ch, None));
+                let menu = format!("Set note ({count})…");
+                ui.menu_button(menu, |ui| edit = self.step_menu(ui, ch, None));
                 self.apply(ch, None, edit);
                 if ui.button("Deselect").on_hover_text("Key: Esc").clicked() {
                     self.selection.clear();
@@ -918,7 +918,7 @@ impl App {
                 write(10.0, &note_name(keyboard.freq(key)), text);
             }
             if let Some(letter) = PIANO_KEYS.get(key) {
-                write(if black { 10.0 } else { 26.0 }, letter.name(), text);
+                write(if black { 10.0 } else { 26.0 }, letter.symbol_or_name(), text);
             }
             let midi = keyboard.lowest + key as i32;
             if self.song.snap && SCALES[self.song.scale].contains(self.song.root as i32, midi) {
@@ -1047,7 +1047,9 @@ fn key_rect(piano: egui::Rect, key: usize) -> egui::Rect {
     let left = piano.left() + whites(key) * width;
     if is_black(key) {
         let size = egui::vec2(width * 0.6, piano.height() * 0.6);
+        // The last key is black: cut off at the edge, as on a piano that ends on A#.
         egui::Rect::from_min_size(egui::pos2(left - size.x / 2.0, piano.top()), size)
+            .intersect(piano)
     } else {
         egui::Rect::from_min_size(egui::pos2(left, piano.top()), egui::vec2(width, piano.height()))
     }
@@ -1140,8 +1142,9 @@ mod tests {
 
         fn frame(&mut self, events: Vec<Event>) {
             self.time += 0.05;
+            let screen = egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 1100.0));
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1000.0, 1100.0))),
+                screen_rect: Some(screen),
                 time: Some(self.time),
                 events,
                 focused: self.focused,
@@ -1309,7 +1312,7 @@ mod tests {
         let held = |gui: &Gui| gui.app.song.keyboard.held;
         let strikes = |gui: &Gui| gui.app.song.keyboard.strikes;
 
-        // F4 and B4 are outside the scale, so only the piano shows them.
+        // F4 and A4 appear only on the piano: F is outside the scale, and no step plays A4.
         let f4 = gui.find("F4");
         gui.click("F4");
         assert_eq!((strikes(&gui)[17], held(&gui)), (1, 0));
@@ -1332,15 +1335,24 @@ mod tests {
         assert_eq!(held(&gui), 1 << 8);
         // With Shift an octave higher; letting go of Shift first must not leave it stuck.
         let shifted = Event::Key {
-            key: egui::Key::J,
+            key: egui::Key::H,
             physical_key: None,
             pressed: true,
             repeat: false,
             modifiers: egui::Modifiers::SHIFT,
         };
         gui.frame(vec![shifted]);
-        assert_eq!(held(&gui), 1 << 8 | 1 << 23);
-        gui.frame(vec![key_event(egui::Key::J, false)]);
+        assert_eq!(held(&gui), 1 << 8 | 1 << 21);
+        gui.frame(vec![key_event(egui::Key::H, false)]);
+        assert_eq!(held(&gui), 1 << 8);
+        // The keys right of L continue the upper octave: E, F, F# and G.
+        let right = {
+            use egui::Key::*;
+            [Semicolon, Quote, CloseBracket, Backslash]
+        };
+        gui.frame(right.iter().map(|key| key_event(*key, true)).collect());
+        assert_eq!(held(&gui), 1 << 8 | 0b1111 << 16);
+        gui.frame(right.iter().map(|key| key_event(*key, false)).collect());
         assert_eq!(held(&gui), 1 << 8);
         gui.focused = false;
         gui.settle();
@@ -1349,10 +1361,10 @@ mod tests {
 
         gui.click("Hold notes");
         gui.click("F4");
-        gui.click("B4");
-        assert_eq!(held(&gui), 1 << 17 | 1 << 23);
+        gui.click("A4");
+        assert_eq!(held(&gui), 1 << 17 | 1 << 21);
         gui.click("F4");
-        assert_eq!(held(&gui), 1 << 23);
+        assert_eq!(held(&gui), 1 << 21);
         gui.click("Hold notes");
         assert_eq!(held(&gui), 0);
     }

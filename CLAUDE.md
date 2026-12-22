@@ -15,6 +15,8 @@ another computer. **Update it whenever a feature, decision or known issue change
 - The user may write in Serbian. Reply in English, and keep the app, code and comments in English.
 - Keep the GUI simple. Every setting must take effect live, during playback.
 - Claude cannot hear the output. Check sound with tests, and ask the user to judge how it sounds.
+- Don't run `cargo fmt`. The code is not in rustfmt's default style (there is no `rustfmt.toml`),
+  so it would rewrite every file. Format by hand and keep lines within 100 characters.
 
 ## Setting up on a new computer
 
@@ -74,10 +76,10 @@ Common changes:
 
 - Starts with 2 channels; "+ Add channel" and "Remove…" change that, from 1 to 16. Each has on/off,
   solo, volume, instrument and waveform. Keys: Space = play/stop, 1-9 = channels.
-- Piano keyboard of 24 keys (two octaves) at the bottom, with its own instrument, waveform, volume
-  and sound settings. Played with the mouse or the keys A S D F G H J K L (white) and W E T Y U O P
-  (black), Shift = an octave higher. Several at once, also while the rhythm is stopped. Octave
-  buttons, "Hold notes", can be hidden.
+- Piano keyboard of 23 keys at the bottom: two octaves from C, without the top B, so it ends on
+  A#. It has its own instrument, waveform, volume and sound settings. Played with the mouse or the
+  keys A S D F G H J K L ; ' \ (white) and W E T Y U O P ] (black), Shift = an octave higher.
+  Several at once, also while the rhythm is stopped. Octave buttons, "Hold notes", can be hidden.
 - "Record" captures everything heard (rhythm, keyboard, live changes) until stopped, then asks where
   to save the WAV. An unsaved recording stays until it is saved or discarded.
 - Waveforms: Sine, Square, Saw, Triangle, Organ, Bell, Pluck. 18 instrument presets,
@@ -128,7 +130,6 @@ Common changes:
 - Songs cannot be saved or loaded; everything is lost when the app closes.
 - The file name window has no automatic test. Opening and cancelling it was checked by hand
   (2026-12-21); saving through it was not.
-- Switching a held "Continuous tone" to a plucked instrument is silent until the next bar starts.
 
 ## History
 
@@ -151,6 +152,12 @@ All on 2026-12-21:
    change recalculates only the channels it affects (a key press: from 12 to 1 microsecond). The very
    first note no longer fades in, which made the first hit of every export slightly soft. Otherwise
    the sound is the same: compared over a minute of random changes.
+
+On 2026-12-22:
+
+9. **Piano keys and a tidy-up:** `;` `'` `]` `\` play E, F, F# and G of the upper octave, and the
+   piano lost its top key (B), so it ends on A#. Switching a held tone to a plucked instrument or a
+   drum now strikes it at once (it used to be silent until the next bar). Long lines shortened.
 
 ## Ideas for next
 

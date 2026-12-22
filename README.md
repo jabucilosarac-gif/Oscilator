@@ -45,8 +45,8 @@ The first build takes a few minutes. The app has only been tested on Windows 11.
 |---|---|
 | Space | Play or stop |
 | 1 to 9 | Turn a channel on or off |
-| A S D F G H J K L | Play the white piano keys |
-| W E T Y U O P | Play the black piano keys |
+| A S D F G H J K L ; ' \ | Play the white piano keys |
+| W E T Y U O P ] | Play the black piano keys |
 | Shift with those keys | Play an octave higher |
 | Click an empty step | Add a note |
 | Click a note | Choose its tone from a list, or join it to the next note |

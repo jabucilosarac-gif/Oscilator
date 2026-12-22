@@ -6,8 +6,8 @@ use std::f32::consts::TAU;
 
 pub const MAX_CHANNELS: usize = 16;
 pub const STEPS: usize = 16;
-/// Keys of the piano keyboard: two octaves.
-pub const KEYS: usize = 24;
+/// Keys of the piano keyboard: two octaves, C to A#.
+pub const KEYS: usize = 23;
 pub const MIN_FREQ: f32 = 30.0;
 pub const MAX_FREQ: f32 = 4000.0;
 
@@ -418,6 +418,15 @@ impl Engine {
             }
         }
         let before = std::mem::replace(&mut self.song, song);
+        for (ch, (old, new)) in before.channels.iter().zip(&song.channels).enumerate() {
+            // A string or a drum is silent until struck, so switching to one strikes it now,
+            // even in the middle of a held note.
+            let waveform = new.sound.waveform;
+            let struck = waveform == Waveform::Pluck || waveform.is_drum();
+            if struck && old.id == new.id && old.sound.waveform != waveform {
+                self.voices[ch].step = None;
+            }
+        }
         for key in 0..KEYS {
             if song.keyboard.strikes[key] != before.keyboard.strikes[key] {
                 self.strike(key);
@@ -523,7 +532,8 @@ impl Engine {
             }
             state.new = false;
             state.minimum = state.minimum.saturating_sub(1);
-            mix += voice.next(note, &keyboard.sound, &self.key_rates, keyboard.volume, &self.common);
+            let (sound, volume) = (&keyboard.sound, keyboard.volume);
+            mix += voice.next(note, sound, &self.key_rates, volume, &self.common);
         }
 
         if self.song.playing {
@@ -656,7 +666,8 @@ mod tests {
         let levels = |song: Song, from: f32, to: f32| {
             let out = render(song, 2.0);
             let part = &out[(from * 6000.0) as usize..(to * 6000.0) as usize];
-            let peaks = part.as_chunks::<240>().0.iter().map(|b| b.iter().fold(0f32, |m, s| m.max(s.abs())));
+            let blocks = part.as_chunks::<240>().0;
+            let peaks = blocks.iter().map(|b| b.iter().fold(0f32, |m, s| m.max(s.abs())));
             peaks.fold((1f32, 0f32), |(lo, hi), p| (lo.min(p), hi.max(p)))
         };
         assert!(levels(song, 4.2, 6.2).0 < 0.01, "separate notes have gaps");
@@ -790,6 +801,22 @@ mod tests {
         after.set_song(song);
         for _ in 0..10000 {
             assert_eq!(before.next_sample(), after.next_sample());
+        }
+    }
+
+    #[test]
+    fn switching_a_held_tone_to_a_string_or_drum_strikes_it() {
+        let peak = |s: &[f32]| s.iter().fold(0f32, |m, s| m.max(s.abs()));
+        for name in ["Guitar", "Kick drum"] {
+            let mut song = one_channel(plain(Waveform::Sine), 220.0);
+            let mut engine = Engine::new(SR, song);
+            for _ in 0..SR as usize / 2 {
+                engine.next_sample();
+            }
+            song.channels[0].sound = preset(name);
+            engine.set_song(song);
+            let out: Vec<f32> = (0..4800).map(|_| engine.next_sample()).collect();
+            assert!(peak(&out[2400..]) > 0.1, "{name}");
         }
     }
 
