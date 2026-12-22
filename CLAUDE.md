@@ -42,6 +42,10 @@ Raise `version` in `Cargo.toml`, commit and push, then push a matching tag (`v0.
 takes about 6 minutes. The README link always points to the latest release. The first tag was pushed
 together with the workflow file, and GitHub did not start a build until it was pushed again.
 
+The user wants only the latest release on GitHub (decided 2026-12-22, at v0.5.0): once a new one
+is published, delete the older releases and their tags. That needs the GitHub CLI (`gh`) or the
+website; git alone cannot delete a release.
+
 ## Code map
 
 | File | Responsibility |
@@ -49,6 +53,7 @@ together with the workflow file, and GitHub did not start a build until it was p
 | `src/main.rs` | GUI (egui/eframe), keyboard shortcuts, export menu, GUI tests |
 | `src/engine.rs` | `Song` (all settings) and `Engine` (turns a song into samples) |
 | `src/sound.rs` | Waveforms, `Sound` settings, instrument `PRESETS`, plucked string |
+| `src/effects.rs` | `Effects` settings and `EffectChain`: distortion, wah, chorus, delay, reverb |
 | `src/music.rs` | Notes, scales, evenly spread rhythms, random numbers |
 | `src/audio.rs` | Sound card output (cpal) |
 | `src/record.rs` | Live recording |
@@ -71,6 +76,8 @@ Common changes:
 - **New scale:** add a row to `SCALES` in `music.rs` and update the array length.
 - **New rhythm:** add a row to `RHYTHMS` in `main.rs` and update the array length.
 - **New per-channel setting:** add it to `Channel` or `Sound` in the engine, then to the GUI.
+- **New effect:** add its settings to `Effects` and a stage to `EffectChain::process` in
+  `effects.rs`, a pedal in `pedals` in `main.rs`, and it to `each_effect` in the effects tests.
 
 ## Features
 
@@ -91,6 +98,9 @@ Common changes:
 - Rhythm presets, evenly spread hits, swing, tap tempo, random melody.
 - Held tones: "Join same notes", "Join with next note" on a step, or "Continuous tone".
 - WAV export (48 kHz, 16-bit, mono) of the selected channels, 1-64 bars, last notes ring out.
+- Effects for each channel and for the keyboard, in a window of their own (the big "Effects"
+  button at the top right): Distortion (Overdrive, Crunch, Fuzz, Bitcrusher), Wah (Auto or
+  Touch), Chorus, Delay (in steps, so it follows the tempo) and Reverb (Freeverb-style).
 
 ## Decisions worth knowing
 
@@ -114,6 +124,15 @@ Common changes:
 - **Changing rhythm, hits or melody clears joins,** so old joins don't reappear unexpectedly.
 - **The tone filter never closes completely.** When it did, low electric piano notes drifted about
   6 cents flat.
+- **Each channel has its own `EffectChain`,** after its voice; the keyboard has one for all its
+  keys. Chains move with their channel like voices. With every effect off and silent, a chain passes
+  the sound straight through: the output is exactly the same as without effects, and the engine
+  is only 10-20% slower. Everything on, on all 16 channels, still runs about 10x real time.
+- **Delay and reverb tails ring out when turned off;** only new sound stops going in. They stop
+  working once input and output have been silent longer than their longest loop. A WAV export
+  rings out for at most 10 seconds and then fades, because strong echoes last half a minute.
+- **The effects window is a separate native window** (an egui "immediate viewport"). In the tests,
+  which have no windows, egui draws it inside the main one instead, over the Effects button.
 - **GUI tests run without a window** (see `Gui` in `main.rs`) and find things by visible text.
   Sending clicks to the real window was unreliable, because the user's mouse interferes.
 
@@ -128,6 +147,8 @@ Common changes:
 - A removed channel cannot be brought back.
 - A recording is kept in memory (about 6 MB a minute) and is lost if the app closes before saving.
 - Songs cannot be saved or loaded; everything is lost when the app closes.
+- Closing the effects window (its X, or the Effects button again) has no automatic test, and
+  neither does how it looks as a separate window.
 - The file name window has no automatic test. Opening and cancelling it was checked by hand
   (2026-12-21); saving through it was not.
 
@@ -159,6 +180,8 @@ On 2026-12-22:
    upper octave, and the piano lost its top key (B), so it ends on A#. Switching a held tone to a
    plucked instrument or a drum now strikes it at once (it used to be silent until the next bar).
    Long lines shortened.
+10. **Effects** (release v0.5.0, the only one kept on GitHub): distortion, wah, chorus, delay and
+    reverb for each channel and the keyboard, in a window of their own.
 
 ## Ideas for next
 

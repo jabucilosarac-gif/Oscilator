@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod effects;
 mod engine;
 mod music;
 mod record;
@@ -8,6 +9,7 @@ mod sound;
 mod wav;
 
 use audio::Shared;
+use effects::{DELAY_TIMES, Drive, Effects};
 use eframe::egui::{self, Color32, Popup, PopupCloseBehavior, RichText, SetOpenCommand, Slider};
 use engine::{KEYS, MAX_CHANNELS, MAX_FREQ, MIN_FREQ, STEPS, Song};
 use music::{NOTE_NAMES, SCALES, euclid, freq_to_midi, midi_to_freq, next_random, note_name};
@@ -30,6 +32,7 @@ const COLORS: [Color32; 8] = [
 ];
 
 const KEYBOARD_COLOR: Color32 = Color32::from_rgb(120, 180, 255);
+const EFFECTS_COLOR: Color32 = Color32::from_rgb(240, 170, 70);
 
 /// Keys that turn the first channels on and off.
 const NUMBERS: [egui::Key; 9] = {
@@ -157,6 +160,10 @@ struct App {
     selection: Selection,
     show_keyboard: bool,
     playing: Playing,
+    /// The effects window is open.
+    show_effects: bool,
+    /// Whose effects the window shows: a channel, by its id, or `None` for the keyboard.
+    effects_for: Option<usize>,
     /// A channel was just added, so scroll to it.
     channel_added: bool,
     random: u32,
@@ -187,6 +194,8 @@ impl App {
             selection: Selection::default(),
             show_keyboard: true,
             playing: Playing::default(),
+            show_effects: false,
+            effects_for: Some(song.channels[0].id),
             channel_added: false,
             random: seed | 1,
             export_bars: 4,
@@ -412,17 +421,21 @@ impl App {
             ui.separator();
             self.export_menu(ui, frame);
             self.recording(ui, frame);
-            let message = |ui: &mut egui::Ui, text: &str, color| {
-                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
-            };
-            match &*self.saving.lock().unwrap() {
-                Saving::Idle => {}
-                Saving::Running => {
-                    ui.spinner();
+            // The Effects button sits at the far right, the message about saving left of it.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.effects_button(ui);
+                let message = |ui: &mut egui::Ui, text: &str, color| {
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+                };
+                match &*self.saving.lock().unwrap() {
+                    Saving::Idle => {}
+                    Saving::Running => {
+                        ui.spinner();
+                    }
+                    Saving::Done(text) => message(ui, text, Color32::LIGHT_GREEN),
+                    Saving::Failed(text) => message(ui, text, Color32::LIGHT_RED),
                 }
-                Saving::Done(text) => message(ui, text, Color32::LIGHT_GREEN),
-                Saving::Failed(text) => message(ui, text, Color32::LIGHT_RED),
-            }
+            });
         });
         ui.weak(
             "Steps: click = add a note or choose its tone, drag = change it, right-click = remove, \
@@ -798,6 +811,88 @@ impl App {
         });
     }
 
+    fn effects_button(&mut self, ui: &mut egui::Ui) {
+        let channels = &self.song.channels[..self.song.count];
+        let any = channels.iter().map(|c| &c.effects).chain([&self.song.keyboard.effects]);
+        let on = any.filter(|effects| effects.count_on() > 0).count() > 0;
+        let color = if on { Color32::BLACK } else { Color32::WHITE };
+        let text = RichText::new("Effects").size(18.0).color(color);
+        let mut button = egui::Button::new(text).min_size(egui::vec2(120.0, 30.0));
+        if on {
+            button = button.fill(EFFECTS_COLOR);
+        }
+        let hover = "Distortion, wah, chorus, delay and reverb, for each channel and the keyboard";
+        if ui.add(button).on_hover_text(hover).clicked() {
+            self.show_effects = !self.show_effects;
+        }
+    }
+
+    /// The effects in a window of their own.
+    fn effects_window(&mut self, ctx: &egui::Context) {
+        if !self.show_effects {
+            return;
+        }
+        let window = egui::ViewportBuilder::default()
+            .with_title("Oscilator effects")
+            .with_inner_size([960.0, 330.0])
+            .with_min_inner_size([420.0, 250.0]);
+        let id = egui::ViewportId::from_hash_of("effects");
+        ctx.show_viewport_immediate(id, window, |ui, class| {
+            if ui.input(|input| input.viewport().close_requested()) {
+                self.show_effects = false;
+            }
+            if class == egui::ViewportClass::EmbeddedWindow {
+                self.effects(ui); // where there are no separate windows, as in the tests
+            } else {
+                egui::CentralPanel::default().show(ui, |ui| self.effects(ui));
+            }
+        });
+    }
+
+    fn effects(&mut self, ui: &mut egui::Ui) {
+        let channels = &self.song.channels[..self.song.count];
+        let mut index = self.effects_for.map(|id| channels.iter().position(|c| c.id == id));
+        if index == Some(None) {
+            // That channel was removed.
+            self.effects_for = Some(channels[0].id);
+            index = Some(Some(0));
+        }
+        // Each choice shows how many effects are on, if any.
+        let named = |name: String, effects: &Effects| match effects.count_on() {
+            0 => name,
+            on => format!("{name} ({on})"),
+        };
+        let mut choices: Vec<_> = (0..self.song.count)
+            .map(|ch| {
+                let c = &self.song.channels[ch];
+                let name = format!("{} {}", ch + 1, preset_name(&c.sound));
+                (named(name, &c.effects), self.color(ch), Some(c.id))
+            })
+            .collect();
+        let keyboard = named("Piano keyboard".into(), &self.song.keyboard.effects);
+        choices.push((keyboard, KEYBOARD_COLOR, None));
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Effects for");
+            for (text, color, pick) in choices {
+                let picked = self.effects_for == pick;
+                let text = RichText::new(text).color(if picked { Color32::BLACK } else { color });
+                let mut button = egui::Button::new(text);
+                if picked {
+                    button = button.fill(color);
+                }
+                if ui.add(button).clicked() {
+                    self.effects_for = pick;
+                }
+            }
+        });
+        ui.separator();
+        let effects = match index {
+            Some(Some(ch)) => &mut self.song.channels[ch].effects,
+            _ => &mut self.song.keyboard.effects,
+        };
+        pedals(ui, effects);
+    }
+
     fn press(&mut self, key: usize) {
         if self.playing.hold {
             self.playing.latched ^= 1 << key;
@@ -1010,6 +1105,115 @@ fn instrument(ui: &mut egui::Ui, sound: &mut Sound) {
     }
 }
 
+/// The effects side by side, like guitar pedals, in the order the sound goes through them.
+fn pedals(ui: &mut egui::Ui, fx: &mut Effects) {
+    let layout = egui::Layout::left_to_right(egui::Align::TOP).with_main_wrap(true);
+    ui.with_layout(layout, |ui| {
+        let d = &mut fx.distortion;
+        pedal(ui, "Distortion", &mut d.on, |ui| {
+            ui.label("Type");
+            egui::ComboBox::from_id_salt("distortion type")
+                .width(100.0)
+                .selected_text(d.kind.name())
+                .show_ui(ui, |ui| {
+                    for (kind, name) in Drive::ALL {
+                        ui.selectable_value(&mut d.kind, kind, name);
+                    }
+                });
+            ui.end_row();
+            setting(ui, "Drive", "How hard the sound is pushed", |ui| {
+                percent(ui, &mut d.drive, 0.0..=1.0)
+            });
+            setting(ui, "Tone", "Dark to bright", |ui| percent(ui, &mut d.tone, 0.0..=1.0));
+            setting(ui, "Mix", "How much of the distorted sound is heard", |ui| {
+                percent(ui, &mut d.mix, 0.0..=1.0)
+            });
+        });
+        let w = &mut fx.wah;
+        pedal(ui, "Wah", &mut w.on, |ui| {
+            ui.label("Pedal");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut w.touch, false, "Auto")
+                    .on_hover_text("Sweeps up and down by itself");
+                ui.selectable_value(&mut w.touch, true, "Touch")
+                    .on_hover_text("Opens up the louder you play");
+            });
+            ui.end_row();
+            ui.label("Speed");
+            let speed = Slider::new(&mut w.speed, 0.2..=8.0)
+                .logarithmic(true)
+                .max_decimals(1)
+                .suffix(" Hz");
+            ui.add_enabled(!w.touch, speed).on_hover_text("Sweeps per second");
+            ui.end_row();
+            setting(ui, "Mix", "How much of the wah is heard", |ui| {
+                percent(ui, &mut w.mix, 0.0..=1.0)
+            });
+        });
+        let c = &mut fx.chorus;
+        pedal(ui, "Chorus", &mut c.on, |ui| {
+            setting(ui, "Depth", "How much the copy wobbles", |ui| {
+                percent(ui, &mut c.depth, 0.0..=1.0)
+            });
+            setting(ui, "Mix", "How loud the copy is", |ui| percent(ui, &mut c.mix, 0.0..=1.0));
+        });
+        let d = &mut fx.delay;
+        pedal(ui, "Delay", &mut d.on, |ui| {
+            ui.label("Time").on_hover_text("Time between echoes, in time with the tempo");
+            let current = DELAY_TIMES.iter().find(|(_, steps)| *steps == d.steps);
+            egui::ComboBox::from_id_salt("delay time")
+                .width(100.0)
+                .selected_text(current.map_or("", |(name, _)| name))
+                .show_ui(ui, |ui| {
+                    for (name, steps) in DELAY_TIMES {
+                        ui.selectable_value(&mut d.steps, steps, name);
+                    }
+                });
+            ui.end_row();
+            setting(ui, "Repeats", "How much of each echo comes back again", |ui| {
+                percent(ui, &mut d.feedback, 0.0..=0.9)
+            });
+            setting(ui, "Mix", "How loud the echoes are", |ui| {
+                percent(ui, &mut d.mix, 0.0..=1.0)
+            });
+        });
+        let r = &mut fx.reverb;
+        pedal(ui, "Reverb", &mut r.on, |ui| {
+            setting(ui, "Size", "Small room to large hall", |ui| {
+                percent(ui, &mut r.size, 0.0..=1.0)
+            });
+            setting(ui, "Mix", "How loud the room is", |ui| percent(ui, &mut r.mix, 0.0..=1.0));
+        });
+    });
+}
+
+/// One effect: a button that turns it on and off, with its settings below.
+fn pedal(ui: &mut egui::Ui, name: &str, on: &mut bool, settings: impl FnOnce(&mut egui::Ui)) {
+    let fill = if *on { EFFECTS_COLOR.gamma_multiply(0.15) } else { ui.visuals().faint_bg_color };
+    egui::Frame::group(ui.style()).fill(fill).show(ui, |ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().slider_width = 90.0;
+            let color = if *on { Color32::BLACK } else { Color32::LIGHT_GRAY };
+            let text = RichText::new(name).strong().size(16.0).color(color);
+            let mut button = egui::Button::new(text).min_size(egui::vec2(170.0, 28.0));
+            if *on {
+                button = button.fill(EFFECTS_COLOR);
+            }
+            if ui.add(button).on_hover_text("Turn on or off").clicked() {
+                *on = !*on;
+            }
+            egui::Grid::new(name).num_columns(2).show(ui, settings);
+        });
+    });
+}
+
+/// A labelled row of a pedal's settings.
+fn setting(ui: &mut egui::Ui, label: &str, hover: &str, add: impl FnOnce(&mut egui::Ui)) {
+    ui.label(label).on_hover_text(hover);
+    add(ui);
+    ui.end_row();
+}
+
 /// `steps`: whether notes are played by steps, which gives them a length.
 fn sound_settings(ui: &mut egui::Ui, s: &mut Sound, steps: bool) {
     let seconds = |value, max| {
@@ -1101,6 +1305,7 @@ impl eframe::App for App {
             });
         });
 
+        self.effects_window(&ui.ctx().clone());
         *self.shared.song.lock().unwrap() = self.song;
         // While playing, repaint for the playhead; otherwise now and then, for device errors.
         let refresh = match (self.song.playing, &self.recorder) {
@@ -1445,6 +1650,34 @@ mod tests {
         gui.click("Same as playing");
         assert_eq!(gui.app.export_channels, None);
         assert!(gui.shows("Save as…"));
+    }
+
+    #[test]
+    fn each_channel_has_its_own_effects_in_a_window() {
+        let mut gui = Gui::new();
+        assert!(!gui.shows("Reverb"));
+        gui.click("Effects");
+        gui.click("Reverb");
+        assert!(gui.app.song.channels[0].effects.reverb.on, "the first channel to begin with");
+        assert!(gui.shows("1 Bass guitar (1)"));
+        gui.click("2 Guitar");
+        gui.click("Delay");
+        let channels = gui.app.song.channels;
+        assert!(channels[1].effects.delay.on && !channels[1].effects.reverb.on);
+        assert!(!channels[0].effects.delay.on);
+        gui.click("Piano keyboard");
+        gui.click("Distortion");
+        gui.click("Overdrive");
+        gui.click("Fuzz");
+        let keyboard = gui.app.song.keyboard.effects;
+        assert!(keyboard.distortion.on && keyboard.distortion.kind == Drive::Fuzz);
+        assert_eq!(channels[0].effects.distortion.kind, Drive::Overdrive);
+
+        // The window follows its channel when another is removed.
+        gui.click("2 Guitar (1)");
+        gui.app.remove_channel(0);
+        gui.settle();
+        assert!(gui.shows("1 Guitar (1)") && gui.app.song.channels[0].effects.delay.on);
     }
 
     #[test]

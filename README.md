@@ -16,6 +16,8 @@ instrument, play together, and you can change everything while they do.
 - **Easy rhythms:** 16 steps per channel, ready-made patterns, evenly spread hits, swing and
   tap tempo
 - **Held notes:** join neighbouring notes into one long tone
+- **Effects for each channel and the keyboard:** distortion (overdrive, crunch, fuzz,
+  bitcrusher), wah, chorus, delay in time with the tempo, and reverb
 - **Live recording** of everything you play and change, saved as WAV
 - **WAV export** of the channels you select
 
@@ -24,8 +26,8 @@ instrument, play together, and you can change everything while they do.
 **[Download Oscilator.exe](https://github.com/jabucilosarac-gif/Oscilator/releases/latest/download/Oscilator.exe)**
 for 64-bit Windows, and run it. There is nothing to install.
 
-Windows may warn about an unknown publisher, because the file isn't signed. All versions are on the
-[releases page](https://github.com/jabucilosarac-gif/Oscilator/releases).
+Windows may warn about an unknown publisher, because the file isn't signed. Only the latest version
+is kept on the [releases page](https://github.com/jabucilosarac-gif/Oscilator/releases).
 
 ## Building it yourself
 
@@ -58,6 +60,14 @@ The first build takes a few minutes. The app has only been tested on Windows 11.
 Open **Sound settings** under a channel to shape its attack, decay, sustain, release, tone,
 vibrato and note length.
 
+## Effects
+
+Click **Effects** at the top right to open the effects window. Pick a channel or the piano keyboard
+at the top, then turn effects on with their buttons. Each channel has its own settings. The sound
+goes through them from left to right: distortion, wah, chorus, delay and reverb. When you turn off
+the delay or reverb, their echoes ring out instead of stopping at once. Effects are included in
+recordings and exports.
+
 ## Recording
 
 Click **Record**, play, and click **Stop recording** to save the result. The recording contains
@@ -68,8 +78,8 @@ lost if you close the app before saving it.
 
 Click **Export WAV…**, tick the channels you want, set the number of bars and choose **Save as…**.
 Notes played on the piano keyboard are not included; use **Record** for those.
-Files are 48 kHz, 16-bit mono. Songs can't be saved and reopened yet, so export anything you want
-to keep.
+Echoes ring out at the end for up to 10 seconds. Files are 48 kHz, 16-bit mono. Songs can't be
+saved and reopened yet, so export anything you want to keep.
 
 ## Development
 

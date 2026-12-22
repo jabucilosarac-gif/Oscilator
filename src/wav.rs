@@ -4,6 +4,8 @@ use crate::engine::{Engine, MAX_CHANNELS, STEPS, Song};
 use std::path::Path;
 
 const SAMPLE_RATE: u32 = 48000;
+/// Strong echoes can go on for half a minute, so the end rings out for at most this long.
+const RING_OUT_SECONDS: u32 = 10;
 
 /// Exports only the channels marked in `channels`, whether or not they are on in the song.
 /// The keyboard is left out: it is only played live.
@@ -20,7 +22,7 @@ pub fn export(
     std::fs::write(path, encode(&render(song, bars), SAMPLE_RATE))
 }
 
-/// Renders `bars` bars from the start, then lets the last notes ring out.
+/// Renders `bars` bars from the start, then lets the last notes and echoes ring out.
 fn render(mut song: Song, bars: u32) -> Vec<i16> {
     song.playing = true;
     song.keyboard.held = 0;
@@ -30,8 +32,16 @@ fn render(mut song: Song, bars: u32) -> Vec<i16> {
     let mut samples: Vec<i16> = (0..length).map(|_| to_i16(engine.next_sample())).collect();
     song.playing = false;
     engine.set_song(song);
-    while !engine.is_silent() {
+    let most = samples.len() + (RING_OUT_SECONDS * SAMPLE_RATE) as usize;
+    while !engine.is_silent() && samples.len() < most {
         samples.push(to_i16(engine.next_sample()));
+    }
+    if samples.len() == most {
+        // Cut short, so the last second fades out.
+        let fade = SAMPLE_RATE as usize;
+        for (i, sample) in samples[most - fade..].iter_mut().enumerate() {
+            *sample = (*sample as f32 * (1.0 - i as f32 / fade as f32)).round() as i16;
+        }
     }
     samples
 }
@@ -73,6 +83,21 @@ mod tests {
         assert!(samples.len() > 4 * 48000 && samples.len() < 9 * 48000);
         assert!(samples.iter().any(|s| s.abs() > 3000));
         assert!(samples.last().unwrap().abs() < 30);
+    }
+
+    #[test]
+    fn echoes_ring_out_but_not_forever() {
+        let mut song = Song { bpm: 120.0, ..Song::default() };
+        let plain = render(song, 1).len();
+        song.channels[0].effects.reverb.on = true;
+        let reverb = render(song, 1).len();
+        assert!(reverb > plain + 24000, "{plain} {reverb}");
+        let delay = &mut song.channels[1].effects.delay;
+        (delay.on, delay.feedback, delay.mix) = (true, 0.9, 1.0);
+        let samples = render(song, 1);
+        let most = (2 + RING_OUT_SECONDS) as usize * 48000;
+        assert_eq!(samples.len(), most);
+        assert_eq!(*samples.last().unwrap(), 0, "fades out");
     }
 
     #[test]

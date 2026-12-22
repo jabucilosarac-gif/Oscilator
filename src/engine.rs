@@ -1,5 +1,6 @@
 //! Turns a `Song` into samples. Knows nothing about the GUI or the sound card.
 
+use crate::effects::{EffectChain, Effects};
 use crate::music::{SCALES, freq_to_midi, midi_to_freq, next_random};
 use crate::sound::{PRESETS, PluckedString, Sound, Waveform};
 use std::f32::consts::TAU;
@@ -49,6 +50,7 @@ pub struct Channel {
     /// true: one continuous tone; false: plays the steps.
     pub hold: bool,
     pub steps: [Step; STEPS],
+    pub effects: Effects,
 }
 
 fn preset(name: &str) -> Sound {
@@ -60,7 +62,8 @@ impl Channel {
         let (name, freq, volume) = STARTERS[starter % STARTERS.len()];
         let steps = [Step { on: false, degree: 0, join: false }; STEPS];
         let sound = preset(name);
-        Channel { id, on: false, solo: false, sound, freq, volume, hold: false, steps }
+        let effects = Effects::default();
+        Channel { id, on: false, solo: false, sound, freq, volume, hold: false, steps, effects }
     }
 
     /// Whether step `i` is held into the next one. The last step joins to the first.
@@ -115,6 +118,7 @@ pub struct Keyboard {
     pub held: u32,
     /// Counts the presses of each key, so that even the quickest tap is noticed.
     pub strikes: [u8; KEYS],
+    pub effects: Effects,
 }
 
 impl Keyboard {
@@ -182,6 +186,7 @@ impl Default for Song {
                 lowest: 48,
                 held: 0,
                 strikes: [0; KEYS],
+                effects: Effects::default(),
             },
         };
         let patterns: [&[(usize, i32)]; 2] = [
@@ -207,7 +212,7 @@ struct Rates {
 }
 
 /// Coefficient for easing towards a target; after `seconds` about 1% is left to go.
-fn ease(seconds: f32, sample_rate: f32) -> f32 {
+pub fn ease(seconds: f32, sample_rate: f32) -> f32 {
     1.0 - (-4.6 / (seconds * sample_rate)).exp()
 }
 
@@ -358,7 +363,10 @@ pub struct Engine {
     key_rates: Rates,
     common: Common,
     voices: [Voice; MAX_CHANNELS],
+    /// The effects of each channel, in the same order as `voices`.
+    chains: [EffectChain; MAX_CHANNELS],
     key_voices: [Voice; KEYS],
+    key_chain: EffectChain,
     key_notes: [KeyNote; KEYS],
     /// Position in the bar, in steps [0, STEPS).
     position: f64,
@@ -391,7 +399,9 @@ impl Engine {
                 vibrato: 0.0,
             },
             voices: std::array::from_fn(|ch| Voice::new(song.channels[ch].id)),
+            chains: std::array::from_fn(|_| EffectChain::new(sample_rate)),
             key_voices: std::array::from_fn(Voice::new),
+            key_chain: EffectChain::new(sample_rate),
             key_notes: [KeyNote::default(); KEYS],
             position: 0.0,
             master: song.master,
@@ -411,10 +421,11 @@ impl Engine {
         if song.playing && !self.song.playing {
             self.position = 0.0;
         }
-        // Removing a channel moves the ones after it; their voices move along.
+        // Removing a channel moves the ones after it; their voices and effects move along.
         for (ch, channel) in song.channels.iter().enumerate() {
             if let Some(from) = self.voices.iter().position(|v| v.id == channel.id) {
                 self.voices.swap(ch, from);
+                self.chains.swap(ch, from);
             }
         }
         let before = std::mem::replace(&mut self.song, song);
@@ -487,9 +498,10 @@ impl Engine {
         self.step().0
     }
 
-    /// True once every note has completely faded out.
+    /// True once every note, echo and reverb has completely faded out.
     pub fn is_silent(&self) -> bool {
         self.voices.iter().chain(&self.key_voices).all(|v| v.is_idle(None))
+            && self.chains.iter().chain([&self.key_chain]).all(EffectChain::is_silent)
     }
 
     pub fn next_sample(&mut self) -> f32 {
@@ -497,6 +509,8 @@ impl Engine {
         self.common.vibrato = (self.vibrato * TAU).sin();
         self.vibrato = (self.vibrato + VIBRATO_HZ / self.common.sample_rate).fract();
 
+        // The delay follows the tempo.
+        let step_seconds = 15.0 / self.song.bpm;
         let mut mix = 0.0;
         for (ch, voice) in self.voices.iter_mut().enumerate() {
             let c = &self.song.channels[ch];
@@ -516,13 +530,20 @@ impl Engine {
                 (self.freqs[ch][step], new_note)
             });
             voice.step = gate.then_some(step);
-            if voice.is_idle(note) {
-                continue;
-            }
-            mix += voice.next(note, s, &self.rates[ch], c.volume, &self.common);
+            let chain = &mut self.chains[ch];
+            let sample = if voice.is_idle(note) {
+                if chain.is_silent() {
+                    continue;
+                }
+                0.0 // still echoing
+            } else {
+                voice.next(note, s, &self.rates[ch], c.volume, &self.common)
+            };
+            mix += chain.process(sample, &c.effects, step_seconds);
         }
 
         let keyboard = &self.song.keyboard;
+        let mut keys = 0.0;
         for (key, voice) in self.key_voices.iter_mut().enumerate() {
             let state = &mut self.key_notes[key];
             let sounding = keyboard.is_held(key) || state.minimum > 0;
@@ -533,8 +554,9 @@ impl Engine {
             state.new = false;
             state.minimum = state.minimum.saturating_sub(1);
             let (sound, volume) = (&keyboard.sound, keyboard.volume);
-            mix += voice.next(note, sound, &self.key_rates, volume, &self.common);
+            keys += voice.next(note, sound, &self.key_rates, volume, &self.common);
         }
+        mix += self.key_chain.process(keys, &keyboard.effects, step_seconds);
 
         if self.song.playing {
             // A step is a sixteenth note: 4 steps per beat.
@@ -705,10 +727,17 @@ mod tests {
         everything.channels.iter_mut().for_each(|c| c.hold = true);
         let mut keys = start_song;
         keys.keyboard.held = (1 << KEYS) - 1;
+        let mut effects = everything;
+        for c in &mut effects.channels {
+            let fx = &mut c.effects;
+            (fx.distortion.on, fx.wah.on, fx.chorus.on) = (true, true, true);
+            (fx.delay.on, fx.reverb.on) = (true, true);
+        }
         for (name, song) in [
             ("two channels", start_song),
             ("two channels and all keys", keys),
             ("all channels", everything),
+            ("all channels with every effect", effects),
         ] {
             // The best of several runs is the least disturbed by other programs.
             let best = (0..5).map(|_| {
