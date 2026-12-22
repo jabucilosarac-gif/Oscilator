@@ -155,9 +155,10 @@ All on 2026-12-21:
 
 On 2026-12-22:
 
-9. **Piano keys and a tidy-up:** `;` `'` `]` `\` play E, F, F# and G of the upper octave, and the
-   piano lost its top key (B), so it ends on A#. Switching a held tone to a plucked instrument or a
-   drum now strikes it at once (it used to be silent until the next bar). Long lines shortened.
+9. **Piano keys and a tidy-up** (release v0.4.0): `;` `'` `]` `\` play E, F, F# and G of the
+   upper octave, and the piano lost its top key (B), so it ends on A#. Switching a held tone to a
+   plucked instrument or a drum now strikes it at once (it used to be silent until the next bar).
+   Long lines shortened.
 
 ## Ideas for next
 
