@@ -6,7 +6,10 @@ use crate::sound::{PRESETS, PluckedString, Sound, Waveform};
 use std::f32::consts::TAU;
 
 pub const MAX_CHANNELS: usize = 16;
+/// Steps in a bar; a step is a sixteenth note.
 pub const STEPS: usize = 16;
+/// The longest pattern a channel can have, in steps.
+pub const MAX_STEPS: usize = 64;
 /// Keys of the piano keyboard: two octaves, C to A#.
 pub const KEYS: usize = 23;
 pub const MIN_FREQ: f32 = 30.0;
@@ -49,7 +52,10 @@ pub struct Channel {
     pub volume: f32,
     /// true: one continuous tone; false: plays the steps.
     pub hold: bool,
-    pub steps: [Step; STEPS],
+    /// How many of `steps` the pattern uses, 1 to `MAX_STEPS`. Steps past it keep their notes,
+    /// so lengthening the pattern again brings them back.
+    pub length: usize,
+    pub steps: [Step; MAX_STEPS],
     pub effects: Effects,
 }
 
@@ -60,28 +66,30 @@ fn preset(name: &str) -> Sound {
 impl Channel {
     fn new(id: usize, starter: usize) -> Self {
         let (name, freq, volume) = STARTERS[starter % STARTERS.len()];
-        let steps = [Step { on: false, degree: 0, join: false }; STEPS];
-        let sound = preset(name);
-        let effects = Effects::default();
-        Channel { id, on: false, solo: false, sound, freq, volume, hold: false, steps, effects }
+        let steps = [Step { on: false, degree: 0, join: false }; MAX_STEPS];
+        let (sound, effects) = (preset(name), Effects::default());
+        let (on, solo, hold, length) = (false, false, false, STEPS);
+        Channel { id, on, solo, sound, freq, volume, hold, length, steps, effects }
     }
 
     /// Whether step `i` is held into the next one. The last step joins to the first.
     pub fn joined(&self, i: usize) -> bool {
-        self.steps[i].on && self.steps[i].join && self.steps[(i + 1) % STEPS].on
+        let next = (i + 1) % self.length;
+        i < self.length && self.steps[i].on && self.steps[i].join && self.steps[next].on
     }
 
     /// Joins every run of neighbouring equal notes into one long note.
     pub fn join_same_notes(&mut self) {
         let first = self.steps[0];
-        // Joining across the bar line would hide the start of the bar, so that is only
-        // done when the whole bar is one note, which then sounds without a break.
-        let whole_bar = self.steps.iter().all(|s| s.on && s.degree == first.degree);
-        for i in 0..STEPS {
-            let next = self.steps[(i + 1) % STEPS];
+        let pattern = &self.steps[..self.length];
+        // Joining across the end of the pattern would hide its start, so that is only done when
+        // the whole pattern is one note, which then sounds without a break.
+        let whole = pattern.iter().all(|s| s.on && s.degree == first.degree);
+        for i in 0..self.length {
+            let next = self.steps[(i + 1) % self.length];
             let step = &mut self.steps[i];
             let same = step.on && next.on && step.degree == next.degree;
-            step.join |= same && (i + 1 < STEPS || whole_bar);
+            step.join |= same && (i + 1 < self.length || whole);
         }
     }
 
@@ -235,7 +243,7 @@ struct Voice {
     volume: f32,
     /// The envelope is still rising to its peak.
     attacking: bool,
-    /// The step this voice is playing, if its note is currently held.
+    /// The step this voice is playing, counted since playing started, if its note is held.
     step: Option<usize>,
     filter: [f32; 2],
     string: PluckedString,
@@ -357,7 +365,7 @@ impl Voice {
 pub struct Engine {
     song: Song,
     // Derived from `song` whenever it changes, so that `next_sample` stays cheap.
-    freqs: [[f32; STEPS]; MAX_CHANNELS],
+    freqs: [[f32; MAX_STEPS]; MAX_CHANNELS],
     audible: [bool; MAX_CHANNELS],
     rates: [Rates; MAX_CHANNELS],
     key_rates: Rates,
@@ -368,7 +376,7 @@ pub struct Engine {
     key_voices: [Voice; KEYS],
     key_chain: EffectChain,
     key_notes: [KeyNote; KEYS],
-    /// Position in the bar, in steps [0, STEPS).
+    /// Steps since playing started. Each channel finds its place in its own pattern from it.
     position: f64,
     master: f32,
     vibrato: f32,
@@ -388,7 +396,7 @@ impl Engine {
     pub fn new(sample_rate: f32, song: Song) -> Self {
         let mut engine = Engine {
             song,
-            freqs: [[0.0; STEPS]; MAX_CHANNELS],
+            freqs: [[0.0; MAX_STEPS]; MAX_CHANNELS],
             audible: [false; MAX_CHANNELS],
             rates: [Rates::default(); MAX_CHANNELS],
             key_rates: Rates::default(),
@@ -480,7 +488,7 @@ impl Engine {
         }
     }
 
-    /// The current step and how far into it we are (0..1).
+    /// The number of the current step since playing started, and how far into it we are (0..1).
     /// Swing lengthens the first step of each pair, which delays the second.
     fn step(&self) -> (usize, f32) {
         let pair = (self.position / 2.0).floor();
@@ -494,6 +502,7 @@ impl Engine {
         }
     }
 
+    /// Steps since playing started; `step % length` is the place in a channel's pattern.
     pub fn current_step(&self) -> usize {
         self.step().0
     }
@@ -515,19 +524,20 @@ impl Engine {
         for (ch, voice) in self.voices.iter_mut().enumerate() {
             let c = &self.song.channels[ch];
             let s = &c.sound;
+            let place = step % c.length;
             let gate = self.song.playing
                 && self.audible[ch]
-                && (c.hold || (c.steps[step].on && (progress < s.length || c.joined(step))));
+                && (c.hold || (c.steps[place].on && (progress < s.length || c.joined(place))));
             let note = gate.then(|| {
                 let new_note = match voice.step {
                     None => true,
                     Some(old) => {
-                        let held = c.hold || (c.joined(old) && step == (old + 1) % STEPS);
-                        // A held sound that dies away is struck again at the start of every bar.
-                        old != step && (!held || (step == 0 && s.fades_out()))
+                        let held = c.hold || (c.joined(old % c.length) && step == old + 1);
+                        // A held sound that dies away is struck again at the start of the pattern.
+                        old != step && (!held || (place == 0 && s.fades_out()))
                     }
                 };
-                (self.freqs[ch][step], new_note)
+                (self.freqs[ch][place], new_note)
             });
             voice.step = gate.then_some(step);
             let chain = &mut self.chains[ch];
@@ -561,7 +571,6 @@ impl Engine {
         if self.song.playing {
             // A step is a sixteenth note: 4 steps per beat.
             self.position += self.song.bpm as f64 * 4.0 / 60.0 / self.common.sample_rate as f64;
-            self.position %= STEPS as f64;
         }
         self.master += (self.song.master - self.master) * self.common.glide;
         // tanh gently limits the output when many channels play at once.
@@ -666,7 +675,7 @@ mod tests {
         let mut song = one_channel(sound, 440.0);
         song.bpm = 120.0;
         song.channels[0].hold = false;
-        song.channels[0].steps = [Step { on: true, degree: 0, join: false }; STEPS];
+        song.channels[0].steps = [Step { on: true, degree: 0, join: false }; MAX_STEPS];
         for (i, step) in render(song, 2.0).chunks(6000).enumerate() {
             let peak = |s: &[f32]| s.iter().fold(0f32, |m, s| m.max(s.abs()));
             assert!(peak(&step[100..1000]) > 4.0 * peak(&step[5000..5900]), "step {i}");
@@ -706,7 +715,7 @@ mod tests {
         let mut song = one_channel(plain(Waveform::Sine), 440.0);
         song.bpm = 120.0;
         song.channels[0].hold = false;
-        song.channels[0].steps = [Step { on: true, degree: 0, join: false }; STEPS];
+        song.channels[0].steps = [Step { on: true, degree: 0, join: false }; MAX_STEPS];
         song.channels[0].join_same_notes();
         let out = render(song, 5.0);
         for block in out[4800..].as_chunks::<240>().0 {
@@ -850,6 +859,49 @@ mod tests {
     }
 
     #[test]
+    fn each_channel_repeats_its_own_number_of_steps() {
+        let mut song = one_channel(plain(Waveform::Saw), 440.0);
+        song.bpm = 120.0; // one step = 6000 samples
+        let c = &mut song.channels[0];
+        (c.hold, c.length) = (false, 3);
+        c.steps = std::array::from_fn(|i| Step { on: i == 0 || i == 3, degree: 0, join: false });
+        let out = render(song, 4.0);
+        for (i, step) in out.chunks(6000).enumerate() {
+            let peak = step[10..5990].iter().fold(0f32, |m, s| m.max(s.abs()));
+            assert_eq!(peak > 0.05, i % 3 == 0, "step {i}: {peak}");
+        }
+    }
+
+    #[test]
+    fn a_one_step_pattern_strikes_on_every_step() {
+        let mut sound = plain(Waveform::Pluck);
+        (sound.decay, sound.length) = (0.05, 1.0);
+        let mut song = one_channel(sound, 440.0);
+        song.bpm = 120.0;
+        let c = &mut song.channels[0];
+        (c.hold, c.length) = (false, 1);
+        c.steps[0] = Step { on: true, degree: 0, join: false };
+        for (i, step) in render(song, 2.0).chunks(6000).enumerate() {
+            let peak = |s: &[f32]| s.iter().fold(0f32, |m, s| m.max(s.abs()));
+            assert!(peak(&step[100..1000]) > 4.0 * peak(&step[5000..5900]), "step {i}");
+        }
+    }
+
+    #[test]
+    fn notes_join_within_the_pattern_length() {
+        let mut c = Song::default().channels[0];
+        c.length = 5;
+        c.steps = std::array::from_fn(|i| Step { on: i != 2, degree: 0, join: false });
+        c.join_same_notes();
+        let joins: Vec<_> = (0..MAX_STEPS).filter(|i| c.joined(*i)).collect();
+        assert_eq!(joins, [0, 3], "4 does not join across the end to 0");
+        c.steps[2].on = true;
+        c.join_same_notes();
+        let joins: Vec<_> = (0..MAX_STEPS).filter(|i| c.joined(*i)).collect();
+        assert_eq!(joins, [0, 1, 2, 3, 4], "the whole pattern is one note");
+    }
+
+    #[test]
     fn the_first_hit_is_as_loud_as_the_others() {
         let kick = preset("Kick drum");
         let mut song = one_channel(Sound { decay: 0.1, release: 0.05, ..kick }, 55.0);
@@ -931,9 +983,11 @@ mod tests {
     #[test]
     fn euclid_has_exact_hit_count() {
         for hits in 0..=16 {
-            assert_eq!(euclid::<16>(hits).iter().filter(|h| **h).count(), hits);
+            assert_eq!((0..16).filter(|i| euclid(hits, 16, *i)).count(), hits);
         }
-        let four: Vec<_> = (0..16).filter(|i| euclid::<16>(4)[*i]).collect();
+        let four: Vec<_> = (0..16).filter(|i| euclid(4, 16, *i)).collect();
         assert_eq!(four, [0, 4, 8, 12]);
+        let three: Vec<_> = (0..7).filter(|i| euclid(3, 7, *i)).collect();
+        assert_eq!(three, [0, 3, 5]);
     }
 }

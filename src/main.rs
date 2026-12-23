@@ -10,8 +10,9 @@ mod wav;
 
 use audio::Shared;
 use effects::{DELAY_TIMES, Drive, Effects};
+use eframe::egui::style::ScrollStyle;
 use eframe::egui::{self, Color32, Popup, PopupCloseBehavior, RichText, SetOpenCommand, Slider};
-use engine::{KEYS, MAX_CHANNELS, MAX_FREQ, MIN_FREQ, STEPS, Song};
+use engine::{KEYS, MAX_CHANNELS, MAX_FREQ, MAX_STEPS, MIN_FREQ, STEPS, Song};
 use music::{NOTE_NAMES, SCALES, euclid, freq_to_midi, midi_to_freq, next_random, note_name};
 use record::{Recorder, Take, Tap};
 use sound::{PRESETS, Sound, Waveform, preset_name};
@@ -87,12 +88,17 @@ enum Saving {
 }
 
 /// Steps marked with Ctrl+click or Shift+click, to be changed together. All in one channel.
-#[derive(Default)]
 struct Selection {
     channel: usize,
-    steps: [bool; STEPS],
+    steps: [bool; MAX_STEPS],
     /// Where a Shift+click range starts.
     anchor: usize,
+}
+
+impl Default for Selection {
+    fn default() -> Self {
+        Selection { channel: 0, steps: [false; MAX_STEPS], anchor: 0 }
+    }
 }
 
 impl Selection {
@@ -101,11 +107,11 @@ impl Selection {
     }
 
     fn count(&self, ch: usize) -> usize {
-        (0..STEPS).filter(|i| self.contains(ch, *i)).count()
+        (0..MAX_STEPS).filter(|i| self.contains(ch, *i)).count()
     }
 
     fn clear(&mut self) {
-        self.steps = [false; STEPS];
+        self.steps = [false; MAX_STEPS];
     }
 
     /// Keeps the selection on its channel when another one is removed.
@@ -166,6 +172,10 @@ struct App {
     effects_for: Option<usize>,
     /// A channel was just added, so scroll to it.
     channel_added: bool,
+    /// How wide a step is drawn, so that a bar fits the window.
+    step_width: f32,
+    /// How far the rows of steps are scrolled sideways.
+    steps_scroll: f32,
     random: u32,
     export_bars: u32,
     /// Channels ticked for export; `None` follows whatever is playing.
@@ -197,6 +207,8 @@ impl App {
             show_effects: false,
             effects_for: Some(song.channels[0].id),
             channel_added: false,
+            step_width: 36.0,
+            steps_scroll: 0.0,
             random: seed | 1,
             export_bars: 4,
             export_channels: None,
@@ -498,28 +510,37 @@ impl App {
                 return;
             }
             ui.separator();
+            ui.label("Steps");
+            let steps = egui::DragValue::new(&mut c.length).range(1..=MAX_STEPS).speed(0.1);
+            let hover = "How long this channel's pattern is. Channels of different lengths \
+                         drift against each other and meet again.";
+            if ui.add(steps).on_hover_text(hover).changed() && self.selection.channel == ch {
+                self.selection.clear();
+            }
+            let length = c.length;
             ui.menu_button("Rhythms…", |ui| {
                 for (name, hits) in RHYTHMS {
                     if ui.button(name).clicked() {
                         c.separate_notes();
-                        for (i, step) in c.steps.iter_mut().enumerate() {
-                            step.on = hits.contains(&i);
+                        // Repeated every bar.
+                        for (i, step) in c.steps[..length].iter_mut().enumerate() {
+                            step.on = hits.contains(&(i % STEPS));
                         }
                         ui.close();
                     }
                 }
             });
             ui.label("Hits");
-            let mut hits = c.steps.iter().filter(|s| s.on).count();
-            let count = egui::DragValue::new(&mut hits).range(0..=STEPS).speed(0.1);
+            let mut hits = c.steps[..length].iter().filter(|s| s.on).count();
+            let count = egui::DragValue::new(&mut hits).range(0..=length).speed(0.1);
             if ui
                 .add(count)
-                .on_hover_text("Drag: spreads this many hits evenly over the bar")
+                .on_hover_text("Drag: spreads this many hits evenly over the pattern")
                 .changed()
             {
                 c.separate_notes();
-                for (step, on) in c.steps.iter_mut().zip(euclid::<STEPS>(hits)) {
-                    step.on = on;
+                for (i, step) in c.steps[..length].iter_mut().enumerate() {
+                    step.on = euclid(hits, length, i);
                 }
             }
             ui.separator();
@@ -527,16 +548,16 @@ impl App {
             if join.on_hover_text("Neighbouring equal notes become one long note").clicked() {
                 c.join_same_notes();
             }
-            let any_joined = (0..STEPS).any(|i| c.joined(i));
+            let any_joined = (0..length).any(|i| c.joined(i));
             if ui.add_enabled(any_joined, egui::Button::new("Separate")).clicked() {
                 c.separate_notes();
             }
             ui.separator();
             if ui.button("🎲 Melody").on_hover_text("Random notes from the scale").clicked() {
-                // The bar still starts on the base note, to give the melody an anchor.
+                // The pattern still starts on the base note, to give the melody an anchor.
                 c.separate_notes();
                 c.steps[0].degree = 0;
-                for step in &mut c.steps[1..] {
+                for step in &mut c.steps[1..length] {
                     step.degree = (next_random(&mut self.random) % 8) as i32;
                 }
             }
@@ -544,7 +565,8 @@ impl App {
             let count = self.selection.count(ch);
             if count == 0 {
                 if ui.button("Select all").clicked() {
-                    self.selection = Selection { channel: ch, steps: [true; STEPS], anchor: 0 };
+                    let steps = std::array::from_fn(|i| i < length);
+                    self.selection = Selection { channel: ch, steps, anchor: 0 };
                 }
             } else {
                 let mut edit = None;
@@ -565,6 +587,13 @@ impl App {
             sound_settings(ui, sound, true);
         });
         remove
+    }
+
+    /// How wide the longest pattern on screen is drawn.
+    fn widest_row(&self) -> f32 {
+        let channels = &self.song.channels[..self.song.count];
+        let shown = channels.iter().filter(|c| !c.hold);
+        shown.map(|c| row_width(c.length, self.step_width)).fold(0.0, f32::max)
     }
 
     fn frequency(&mut self, ui: &mut egui::Ui, ch: usize) {
@@ -634,7 +663,7 @@ impl App {
     fn targets(&self, ch: usize, single: Option<usize>) -> Vec<usize> {
         match single {
             Some(i) => vec![i],
-            None => (0..STEPS).filter(|i| self.selection.contains(ch, *i)).collect(),
+            None => (0..MAX_STEPS).filter(|i| self.selection.contains(ch, *i)).collect(),
         }
     }
 
@@ -643,7 +672,7 @@ impl App {
         let steps = &self.song.channels[ch].steps;
         let mut targets = self.targets(ch, single);
         targets.retain(|&i| {
-            let next = (i + 1) % STEPS;
+            let next = (i + 1) % self.song.channels[ch].length;
             let allowed = single.is_some() || (next > i && self.selection.contains(ch, next));
             allowed && steps[i].on && steps[next].on
         });
@@ -709,106 +738,125 @@ impl App {
         }
     }
 
+    /// The steps of a channel's pattern, in one row. Long patterns scroll sideways, all channels
+    /// together, so that steps stay lined up; the channel's controls stay where they are.
     fn steps(&mut self, ui: &mut egui::Ui, ch: usize) {
-        let playhead = self.song.playing.then(|| self.shared.step.load(Ordering::Relaxed));
+        // Every row is as wide as the longest, so that they all scroll the same distance.
+        let width = self.widest_row();
+        // A solid scroll bar takes up room below the steps; egui's usual one covers them.
+        ui.spacing_mut().scroll = ScrollStyle { bar_width: SCROLL_BAR, ..ScrollStyle::solid() };
+        let scrolled = egui::ScrollArea::horizontal()
+            .id_salt("steps")
+            .horizontal_scroll_offset(self.steps_scroll)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_min_width(width);
+                    self.row_of_steps(ui, ch);
+                });
+            });
+        let offset = scrolled.state.clamped_offset().x;
+        if (offset - self.steps_scroll).abs() > 0.01 {
+            self.steps_scroll = offset;
+            ui.ctx().request_repaint(); // for the rows above, drawn already
+        }
+    }
+
+    fn row_of_steps(&mut self, ui: &mut egui::Ui, ch: usize) {
+        let length = self.song.channels[ch].length;
+        let playing = self.song.playing.then(|| self.shared.step.load(Ordering::Relaxed));
+        let playhead = playing.map(|step| step % length);
         let audible = self.song.audible(ch);
         let color = self.color(ch);
-        ui.horizontal(|ui| {
-            const GAP: f32 = 4.0;
-            const BEAT_GAP: f32 = 6.0;
-            ui.spacing_mut().item_spacing.x = GAP;
-            let gaps = 18.0 * GAP + 3.0 * BEAT_GAP;
-            let width = ((ui.available_width() - gaps) / STEPS as f32).clamp(36.0, 70.0);
-            for i in 0..STEPS {
-                if i > 0 && i % 4 == 0 {
-                    ui.add_space(BEAT_GAP);
-                }
-                let (rect, response) =
-                    ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click_and_drag());
-                let selected = self.selection.contains(ch, i);
-                // A selected step stands for the whole selection.
-                let single = (!selected).then_some(i);
-                let mut toggle_list = None;
-                if response.clicked() {
-                    let modifiers = ui.input(|input| input.modifiers);
-                    if modifiers.command || modifiers.shift {
-                        self.selection.click(ch, i, modifiers.shift);
-                    } else {
-                        let step = &mut self.song.channels[ch].steps[i];
-                        if selected || step.on {
-                            toggle_list = Some(SetOpenCommand::Toggle);
-                        } else {
-                            step.on = true;
-                        }
-                        if !selected {
-                            self.selection.clear();
-                        }
-                    }
-                }
-                if response.secondary_clicked() {
-                    self.apply(ch, single, Some(Edit::Remove));
-                    toggle_list = Some(SetOpenCommand::Bool(false));
-                }
-                if response.drag_started_by(egui::PointerButton::Primary) {
-                    self.drag = 0.0;
-                    self.song.channels[ch].steps[i].on = true;
-                }
-                if response.dragged_by(egui::PointerButton::Primary) {
-                    self.drag -= response.drag_delta().y;
-                    let moved = (self.drag / 10.0).trunc();
-                    self.drag -= moved * 10.0;
-                    for target in self.targets(ch, single) {
-                        let degree = &mut self.song.channels[ch].steps[target].degree;
-                        *degree = (*degree + moved as i32).clamp(-MAX_DEGREE, MAX_DEGREE);
-                    }
-                }
-                let mut edit = None;
-                Popup::menu(&response)
-                    .open_memory(toggle_list)
-                    .show(|ui| edit = self.step_menu(ui, ch, single));
-                self.apply(ch, single, edit);
-                let picked = self.song.channels[ch].steps[i];
-
-                let fill = match (picked.on, audible) {
-                    (true, true) => color,
-                    (true, false) => color.gamma_multiply(0.45),
-                    _ => Color32::from_gray(if (i / 4) % 2 == 0 { 55 } else { 42 }),
-                };
-                let painter = ui.painter();
-                painter.rect_filled(rect, 4.0, fill);
-                if self.song.channels[ch].joined(i) {
-                    // A bridge to the next step; the next step is drawn over its far end.
-                    let gap = if i % 4 == 3 { GAP + BEAT_GAP } else { GAP };
-                    let reach = if i + 1 < STEPS { gap + 4.0 } else { 6.0 };
-                    let bridge = egui::Rect::from_x_y_ranges(
-                        rect.right() - 4.0..=rect.right() + reach,
-                        rect.shrink2(egui::vec2(0.0, 7.0)).y_range(),
-                    );
-                    painter.rect_filled(bridge, 0.0, fill);
-                }
-                let stroke = if playhead == Some(i) {
-                    egui::Stroke::new(2.5, Color32::WHITE)
-                } else if response.hovered() {
-                    egui::Stroke::new(1.0, Color32::GRAY)
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.add_space(EDGE);
+        let width = self.step_width;
+        for i in 0..length {
+            ui.add_space(gap_before(i));
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(width, 32.0), egui::Sense::click_and_drag());
+            let selected = self.selection.contains(ch, i);
+            // A selected step stands for the whole selection.
+            let single = (!selected).then_some(i);
+            let mut toggle_list = None;
+            if response.clicked() {
+                let modifiers = ui.input(|input| input.modifiers);
+                if modifiers.command || modifiers.shift {
+                    self.selection.click(ch, i, modifiers.shift);
                 } else {
-                    egui::Stroke::NONE
-                };
-                painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
-                if self.selection.contains(ch, i) {
-                    let stroke = egui::Stroke::new(2.0, Color32::YELLOW);
-                    painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Outside);
-                }
-                if picked.on {
-                    painter.text(
-                        rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        note_name(self.song.freq(ch, picked.degree)),
-                        egui::FontId::proportional(13.0),
-                        if audible { Color32::BLACK } else { Color32::LIGHT_GRAY },
-                    );
+                    let step = &mut self.song.channels[ch].steps[i];
+                    if selected || step.on {
+                        toggle_list = Some(SetOpenCommand::Toggle);
+                    } else {
+                        step.on = true;
+                    }
+                    if !selected {
+                        self.selection.clear();
+                    }
                 }
             }
-        });
+            if response.secondary_clicked() {
+                self.apply(ch, single, Some(Edit::Remove));
+                toggle_list = Some(SetOpenCommand::Bool(false));
+            }
+            if response.drag_started_by(egui::PointerButton::Primary) {
+                self.drag = 0.0;
+                self.song.channels[ch].steps[i].on = true;
+            }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                self.drag -= response.drag_delta().y;
+                let moved = (self.drag / 10.0).trunc();
+                self.drag -= moved * 10.0;
+                for target in self.targets(ch, single) {
+                    let degree = &mut self.song.channels[ch].steps[target].degree;
+                    *degree = (*degree + moved as i32).clamp(-MAX_DEGREE, MAX_DEGREE);
+                }
+            }
+            let mut edit = None;
+            Popup::menu(&response)
+                .open_memory(toggle_list)
+                .show(|ui| edit = self.step_menu(ui, ch, single));
+            self.apply(ch, single, edit);
+            let picked = self.song.channels[ch].steps[i];
+
+            let fill = match (picked.on, audible) {
+                (true, true) => color,
+                (true, false) => color.gamma_multiply(0.45),
+                _ => Color32::from_gray(if (i / 4) % 2 == 0 { 55 } else { 42 }),
+            };
+            let painter = ui.painter();
+            painter.rect_filled(rect, 4.0, fill);
+            if self.song.channels[ch].joined(i) {
+                // A bridge to the next step; the next step is drawn over its far end.
+                // Only a stub on the last step, where the join goes back to the first.
+                let reach = if i + 1 < length { GAP + gap_before(i + 1) + 4.0 } else { 6.0 };
+                let bridge = egui::Rect::from_x_y_ranges(
+                    rect.right() - 4.0..=rect.right() + reach,
+                    rect.shrink2(egui::vec2(0.0, 7.0)).y_range(),
+                );
+                painter.rect_filled(bridge, 0.0, fill);
+            }
+            let stroke = if playhead == Some(i) {
+                egui::Stroke::new(2.5, Color32::WHITE)
+            } else if response.hovered() {
+                egui::Stroke::new(1.0, Color32::GRAY)
+            } else {
+                egui::Stroke::NONE
+            };
+            painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Inside);
+            if self.selection.contains(ch, i) {
+                let stroke = egui::Stroke::new(2.0, Color32::YELLOW);
+                painter.rect_stroke(rect, 4.0, stroke, egui::StrokeKind::Outside);
+            }
+            if picked.on {
+                painter.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    note_name(self.song.freq(ch, picked.degree)),
+                    egui::FontId::proportional(13.0),
+                    if audible { Color32::BLACK } else { Color32::LIGHT_GRAY },
+                );
+            }
+        }
     }
 
     fn effects_button(&mut self, ui: &mut egui::Ui) {
@@ -1013,7 +1061,11 @@ impl App {
                 write(10.0, &note_name(keyboard.freq(key)), text);
             }
             if let Some(letter) = PIANO_KEYS.get(key) {
-                write(if black { 10.0 } else { 26.0 }, letter.symbol_or_name(), text);
+                let letter = match letter {
+                    egui::Key::Quote => "'", // egui has only a name for it
+                    _ => letter.symbol_or_name(),
+                };
+                write(if black { 10.0 } else { 26.0 }, letter, text);
             }
             let midi = keyboard.lowest + key as i32;
             if self.song.snap && SCALES[self.song.scale].contains(self.song.root as i32, midi) {
@@ -1270,6 +1322,38 @@ fn percent(ui: &mut egui::Ui, value: &mut f32, range: std::ops::RangeInclusive<f
     );
 }
 
+/// Space between steps; beats and bars get a little more.
+const GAP: f32 = 4.0;
+const BEAT_GAP: f32 = 6.0;
+const BAR_GAP: f32 = 16.0;
+/// Space at both ends of a row, so that the outline of a selected step isn't cut off.
+const EDGE: f32 = 2.0;
+/// How thick the scroll bar below the steps is.
+const SCROLL_BAR: f32 = 8.0;
+
+/// The extra space before step `i` of a pattern.
+fn gap_before(i: usize) -> f32 {
+    match i {
+        0 => 0.0,
+        _ if i.is_multiple_of(STEPS) => BAR_GAP,
+        _ if i.is_multiple_of(4) => BEAT_GAP,
+        _ => 0.0,
+    }
+}
+
+/// The step width at which one bar fills `available` points.
+fn step_width(available: f32) -> f32 {
+    // One point is left over, so that rounding never makes a single bar scroll.
+    let rest = row_width(STEPS, 0.0) + 1.0;
+    ((available - rest) / STEPS as f32).clamp(36.0, 70.0)
+}
+
+/// How wide a pattern of `length` steps is drawn.
+fn row_width(length: usize, step: f32) -> f32 {
+    let gaps: f32 = (0..length).map(gap_before).sum();
+    length as f32 * step + length.saturating_sub(1) as f32 * GAP + gaps + 2.0 * EDGE
+}
+
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.shortcuts(ui);
@@ -1278,10 +1362,14 @@ impl eframe::App for App {
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                 let mut removed = None;
+                // A bar of steps fits the window.
+                let group = egui::Frame::group(ui.style());
+                let inside = ui.available_width() - group.total_margin().sum().x;
+                self.step_width = step_width(inside);
                 for ch in 0..self.song.count {
                     ui.push_id(self.song.channels[ch].id, |ui| {
-                        egui::Frame::group(ui.style()).show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
+                        group.show(ui, |ui| {
+                            ui.set_min_width(inside);
                             if self.channel(ui, ch) {
                                 removed = Some(ch);
                             }
@@ -1328,6 +1416,8 @@ mod tests {
         app: App,
         ctx: egui::Context,
         texts: Vec<(String, Pos2)>,
+        /// The visible part of every filled rectangle.
+        rects: Vec<egui::Rect>,
         time: f64,
         focused: bool,
     }
@@ -1338,6 +1428,7 @@ mod tests {
                 app: App::new(),
                 ctx: egui::Context::default(),
                 texts: Vec::new(),
+                rects: Vec::new(),
                 time: 0.0,
                 focused: true,
             };
@@ -1358,7 +1449,11 @@ mod tests {
             let mut frame = eframe::Frame::_new_kittest();
             let output = self.ctx.run_ui(input, |ui| self.app.ui(ui, &mut frame));
             self.texts.clear();
+            self.rects.clear();
             for clipped in &output.shapes {
+                if let Shape::Rect(r) = &clipped.shape {
+                    self.rects.push(r.rect.intersect(clipped.clip_rect));
+                }
                 collect_texts(&clipped.shape, clipped.clip_rect, &mut self.texts);
             }
             output.drop_without_applying_deltas(); // there is no GPU to send them to
@@ -1466,7 +1561,8 @@ mod tests {
         // The selection stays, and its notes join to each other but not to step 12.
         gui.click("Set note (5)…");
         gui.click("Join selected notes");
-        let joined: Vec<_> = (0..STEPS).filter(|i| gui.app.song.channels[0].joined(*i)).collect();
+        let bass = gui.app.song.channels[0];
+        let joined: Vec<_> = (0..MAX_STEPS).filter(|i| bass.joined(*i)).collect();
         assert_eq!(joined, [6, 7, 8, 9]);
 
         gui.click_at(from, PointerButton::Secondary);
@@ -1496,7 +1592,8 @@ mod tests {
         gui.click("+ Add channel");
         assert!(gui.shows("3 ON") && gui.shows("Trumpet"));
         assert!(gui.app.song.channels[2].steps.iter().all(|s| !s.on), "starts empty");
-        gui.app.selection = Selection { channel: 2, steps: [true; STEPS], anchor: 0 };
+        let steps = std::array::from_fn(|i| i < STEPS);
+        gui.app.selection = Selection { channel: 2, steps, anchor: 0 };
 
         gui.click("Remove…"); // the first one on screen
         gui.click("Remove channel 1");
@@ -1519,6 +1616,7 @@ mod tests {
 
         // F4 and A4 appear only on the piano: F is outside the scale, and no step plays A4.
         let f4 = gui.find("F4");
+        assert!(gui.shows("'") && !gui.shows("Quote"));
         gui.click("F4");
         assert_eq!((strikes(&gui)[17], held(&gui)), (1, 0));
         // Pressed and released within a single frame.
@@ -1678,6 +1776,76 @@ mod tests {
         gui.app.remove_channel(0);
         gui.settle();
         assert!(gui.shows("1 Guitar (1)") && gui.app.song.channels[0].effects.delay.on);
+    }
+
+    #[test]
+    fn longer_patterns_scroll_sideways() {
+        let mut gui = Gui::new();
+        let bass = &mut gui.app.song.channels[0];
+        bass.length = 40;
+        bass.steps[38] = bass.steps[0];
+        bass.steps[38].degree = 4; // G2, otherwise only in the list
+        bass.steps[1] = bass.steps[38];
+        gui.settle();
+        let start = gui.find("G2");
+        let visible = gui.texts.iter().filter(|(t, _)| t == "G2").count();
+        assert_eq!(visible, 1, "step 38 is past the right edge of the window");
+        let middle = Pos2::new(500.0, start.y);
+        gui.frame(vec![Event::PointerMoved(middle)]);
+        gui.frame(vec![Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(-3000.0, 0.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        gui.settle();
+        let g2 = gui.find("G2");
+        assert!(g2.x > start.x + 100.0 && (g2.y - start.y).abs() < 5.0, "step 38, same row");
+        assert!(gui.shows("Select all"), "the controls stay");
+        gui.click("G2");
+        gui.click("Remove note");
+        assert!(!gui.app.song.channels[0].steps[38].on);
+
+        gui.click("Select all");
+        assert_eq!(gui.app.selection.count(0), 40);
+        gui.app.song.channels[0].length = 4;
+        gui.settle();
+        assert!(!gui.shows("E2"), "step 12 is past the end now");
+        gui.app.song.channels[0].length = 16;
+        gui.settle();
+        assert!(gui.shows("E2"), "and comes back");
+    }
+
+    #[test]
+    fn the_scroll_bar_is_below_the_steps() {
+        let mut gui = Gui::new();
+        let bars = |gui: &Gui| -> Vec<egui::Rect> {
+            let is_bar = |r: &&egui::Rect| (r.height() - SCROLL_BAR).abs() < 0.1;
+            gui.rects.iter().filter(is_bar).filter(|r| r.width() > 500.0).copied().collect()
+        };
+        assert!(bars(&gui).is_empty(), "a single bar fits");
+        gui.app.song.channels[0].length = 40;
+        gui.settle();
+        let step = gui.find("D2");
+        gui.frame(vec![Event::PointerMoved(step)]); // a floating bar would show up now
+        gui.settle();
+        let row = gui.rects.iter().find(|r| r.height() == 32.0 && r.contains(step)).unwrap();
+        let below = bars(&gui).into_iter().filter(|r| r.top() < row.bottom() + 20.0);
+        let tops: Vec<_> = below.map(|r| r.top()).collect();
+        assert!(!tops.is_empty() && tops.iter().all(|top| *top >= row.bottom()), "{tops:?}");
+    }
+
+    #[test]
+    fn a_selection_reaches_past_the_first_bar() {
+        let mut gui = Gui::new();
+        gui.app.song.channels[0].length = 40;
+        gui.app.song.channels[0].steps[38].on = true;
+        gui.settle();
+        gui.click("Select all"); // the first one on screen
+        gui.click("Set note (40)…");
+        gui.click("Remove selected notes");
+        assert!(gui.app.song.channels[0].steps.iter().all(|s| !s.on));
     }
 
     #[test]

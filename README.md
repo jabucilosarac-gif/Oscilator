@@ -13,8 +13,10 @@ instrument, play together, and you can change everything while they do.
 - **18 synthesized instruments,** including guitar, bass, trumpet, violin, flute, organ,
   electric piano and drums
 - **Stays in key:** notes snap to the key and scale you choose
-- **Easy rhythms:** 16 steps per channel, ready-made patterns, evenly spread hits, swing and
-  tap tempo
+- **Easy rhythms:** ready-made patterns, evenly spread hits, swing and tap tempo
+- **Any pattern length:** each channel repeats its own number of steps, from 1 to 64; channels
+  of different lengths drift against each other and meet again. Long patterns scroll sideways,
+  all channels together, with a scroll bar below the notes
 - **Held notes:** join neighbouring notes into one long tone
 - **Effects for each channel and the keyboard:** distortion (overdrive, crunch, fuzz,
   bitcrusher), wah, chorus, delay in time with the tempo, and reverb
@@ -55,6 +57,7 @@ The first build takes a few minutes. The app has only been tested on Windows 11.
 | Drag a note up or down | Change its tone |
 | Right-click a note | Remove it |
 | Ctrl+click or Shift+click steps | Select several, to change them together |
+| Shift+mouse wheel, or the bar below the steps | Scroll through a long pattern |
 | Esc | Clear the selection |
 
 Open **Sound settings** under a channel to shape its attack, decay, sustain, release, tone,

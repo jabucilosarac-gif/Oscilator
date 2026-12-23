@@ -94,7 +94,9 @@ Common changes:
 - Steps: click an empty one to add a note, click a note for the tone list, drag to change pitch,
   right-click to remove. Ctrl+click, Shift+click or "Select all" selects several in one channel;
   picking a tone, dragging, joining or removing then applies to all of them. Esc deselects.
-- Rhythm presets, evenly spread hits, swing, tap tempo, random melody.
+- Each channel has its own pattern length, "Steps", 1 to 64 (16 to begin with), in one row.
+  A bar fits the window; longer patterns scroll sideways (scroll bar below, or Shift+mouse wheel).
+- Rhythm presets (repeated every bar), evenly spread hits, swing, tap tempo, random melody.
 - Held tones: "Join same notes", "Join with next note" on a step, or "Continuous tone".
 - WAV export (48 kHz, 16-bit, mono) of the selected channels, 1-64 bars, last notes ring out.
 - Effects for each channel and for the keyboard, in a window of their own (the big "Effects"
@@ -117,9 +119,21 @@ Common changes:
   are the English ones (Y and Z are swapped on QWERTZ).
 - **Drum, Snare and HiHat waveforms have no buttons;** they are chosen as instruments, to keep the
   channel row short.
-- **Plucked instruments, drums and Bell sounds fade even when held,** and are struck again at the start of
-  each bar. Otherwise a held one would go silent for good.
-- **"Join same notes" does not join across the bar line** unless all 16 steps are the same note.
+- **Plucked instruments, drums and Bell sounds fade even when held,** and are struck again at the
+  start of their pattern. Otherwise a held one would go silent for good.
+- **"Join same notes" does not join across the end of the pattern** unless all of its steps are the
+  same note.
+- **The engine counts steps since playing started** (`Engine::position`, never wrapped); a channel
+  plays step `count % length`. A voice remembers that count, not the place in the pattern, so a
+  one-step pattern is still struck on every step.
+- **Steps past a channel's length keep their notes,** so shortening and lengthening it again brings
+  them back. `Channel::steps` always holds `MAX_STEPS`; `STEPS` (16) is the length of a bar, used
+  by WAV export, the rhythm presets and the step width in the GUI.
+- **Only the rows of steps scroll sideways, all channels together** (`App::steps_scroll`), so a
+  channel's controls stay in view and step 20 of one channel stays above step 20 of the next.
+  Every row is padded to the width of the longest pattern, so they all scroll the same distance.
+- **The scroll bar of the steps is egui's solid kind,** which takes up room below them. The default
+  one floats over the content and covered the notes.
 - **Changing rhythm, hits or melody clears joins,** so old joins don't reappear unexpectedly.
 - **The tone filter never closes completely.** When it did, low electric piano notes drifted about
   6 cents flat.
@@ -144,6 +158,8 @@ Common changes:
   around the antivirus; the user or their administrator has to allow it. `cargo run` works.
 - The published `.exe` is not signed, so Windows may warn about an unknown publisher.
 - A removed channel cannot be brought back.
+- Shortening a pattern in the middle of a joined note makes its new last step join to the first
+  one, if that has a note. "Separate" undoes it.
 - A recording is kept in memory (about 6 MB a minute) and is lost if the app closes before saving.
 - Songs cannot be saved or loaded; everything is lost when the app closes.
 - Closing the effects window (its X, or the Effects button again) has no automatic test, and
@@ -181,6 +197,13 @@ On 2026-12-22:
    Long lines shortened.
 10. **Effects** (release v0.5.0): distortion, wah, chorus, delay and reverb for each channel and
     the keyboard, in a window of their own.
+11. **Pattern length for each channel:** 1 to 64 steps, in one row that scrolls sideways.
+
+On 2026-12-23:
+
+12. **Scroll bar below the notes,** and a third review: changing a selection now reaches past step 16
+    (it silently skipped the rest), slow scrolling isn't lost, the outline of a selected first step
+    isn't cut off, and the `'` piano key no longer says "Quote". New README screenshot.
 
 ## Ideas for next
 
@@ -188,5 +211,4 @@ Suggestions, not requested by the user yet:
 
 - Save and load songs.
 - Record the keyboard into a channel's steps.
-- Patterns longer than one bar.
 - One WAV file per channel in a single export.

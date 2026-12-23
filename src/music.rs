@@ -64,7 +64,8 @@ pub fn next_random(state: &mut u32) -> u32 {
     *state
 }
 
-/// Spreads `hits` as evenly as possible (a Euclidean rhythm). The first is always on step 0.
-pub fn euclid<const N: usize>(hits: usize) -> [bool; N] {
-    std::array::from_fn(|i| (i * hits) % N < hits)
+/// Whether step `i` of `steps` is a hit, when `hits` are spread as evenly as possible
+/// (a Euclidean rhythm). The first is always on step 0.
+pub fn euclid(hits: usize, steps: usize, i: usize) -> bool {
+    (i * hits) % steps < hits
 }
