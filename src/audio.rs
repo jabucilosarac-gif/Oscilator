@@ -4,15 +4,31 @@ use crate::engine::{Engine, Song};
 use crate::record::Tap;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, ErrorKind, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Shared between the GUI and the audio thread.
 pub struct Shared {
     pub song: Mutex<Song>,
+    /// See `Engine::current_step`, `current_part` and `is_finished`.
     pub step: AtomicUsize,
+    pub part: AtomicUsize,
+    pub finished: AtomicBool,
     pub tap: Arc<Tap>,
     pub error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    pub fn new(song: Song) -> Self {
+        Shared {
+            song: Mutex::new(song),
+            step: AtomicUsize::new(0),
+            part: AtomicUsize::new(0),
+            finished: AtomicBool::new(false),
+            tap: Arc::new(Tap::new()),
+            error: Mutex::new(None),
+        }
+    }
 }
 
 /// Starts audio on the default output. It runs for as long as the returned `Stream` exists.
@@ -61,6 +77,8 @@ fn build<T: SizedSample + FromSample<f32>>(
                     frame.fill(T::from_sample(sample));
                 }
                 shared.step.store(engine.current_step(), Ordering::Relaxed);
+                shared.part.store(engine.current_part(), Ordering::Relaxed);
+                shared.finished.store(engine.is_finished(), Ordering::Relaxed);
             },
             move |err: cpal::Error| match err.kind() {
                 // These are warnings; audio keeps running.
@@ -88,12 +106,7 @@ mod tests {
     #[ignore]
     fn sound_card_is_recorded() {
         let song = Song { playing: true, master: 0.1, ..Song::default() };
-        let shared = Arc::new(Shared {
-            song: Mutex::new(song),
-            step: AtomicUsize::new(0),
-            tap: Arc::new(Tap::new()),
-            error: Mutex::new(None),
-        });
+        let shared = Arc::new(Shared::new(song));
         let _stream = start(shared.clone()).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         let recorder = Recorder::start(shared.tap.clone());

@@ -10,6 +10,8 @@ pub const MAX_CHANNELS: usize = 16;
 pub const STEPS: usize = 16;
 /// The longest pattern a channel can have, in steps.
 pub const MAX_STEPS: usize = 64;
+/// The most parts a sequence can have.
+pub const MAX_PARTS: usize = 32;
 /// Keys of the piano keyboard: two octaves, C to A#.
 pub const KEYS: usize = 23;
 pub const MIN_FREQ: f32 = 30.0;
@@ -98,6 +100,50 @@ impl Channel {
     }
 }
 
+/// Channels that play together for a while, as one part of a sequence.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Part {
+    /// One bit per channel, by its `Channel::id`. None at all makes a pause.
+    pub channels: u16,
+    pub repeats: u32,
+}
+
+impl Part {
+    pub fn has(&self, id: usize) -> bool {
+        self.channels & (1 << id) != 0
+    }
+}
+
+/// Parts that are played one after another.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Sequence {
+    /// Off: all channels play together, as if there were no sequence.
+    pub on: bool,
+    /// Start over after the last part instead of stopping.
+    pub repeat: bool,
+    /// How many of `parts` are in use.
+    pub count: usize,
+    pub parts: [Part; MAX_PARTS],
+}
+
+impl Sequence {
+    pub fn is_active(&self) -> bool {
+        self.on && self.count > 0
+    }
+
+    pub fn add(&mut self, part: Part) {
+        if self.count < MAX_PARTS {
+            self.parts[self.count] = part;
+            self.count += 1;
+        }
+    }
+
+    pub fn remove(&mut self, i: usize) {
+        self.parts[i..self.count].rotate_left(1);
+        self.count -= 1;
+    }
+}
+
 /// Everything the GUI can change. `Copy`, so the audio thread can take it without allocating.
 #[derive(Clone, Copy, PartialEq)]
 pub struct Song {
@@ -113,6 +159,7 @@ pub struct Song {
     pub count: usize,
     pub channels: [Channel; MAX_CHANNELS],
     pub keyboard: Keyboard,
+    pub sequence: Sequence,
 }
 
 /// The piano keyboard, played live and independent of the rhythm.
@@ -150,10 +197,25 @@ impl Song {
     }
 
     pub fn remove_channel(&mut self, channel: usize) {
+        // A new channel may get the same id later, and must not end up in old parts.
+        let id = self.channels[channel].id;
+        self.sequence.parts.iter_mut().for_each(|part| part.channels &= !(1 << id));
         // The removed one ends up just past the others and keeps its sound while it fades out.
         self.channels[channel..self.count].rotate_left(1);
         self.count -= 1;
         self.channels[self.count].on = false;
+    }
+
+    /// Steps in one repeat of a part: its longest pattern, or a bar if it has none.
+    pub fn repeat_steps(&self, part: &Part) -> usize {
+        let channels = self.channels[..self.count].iter();
+        channels.filter(|c| part.has(c.id) && !c.hold).map(|c| c.length).max().unwrap_or(STEPS)
+    }
+
+    /// Steps in the whole sequence, played once.
+    pub fn sequence_steps(&self) -> usize {
+        let parts = &self.sequence.parts[..self.sequence.count];
+        parts.iter().map(|part| self.repeat_steps(part) * part.repeats as usize).sum()
     }
 
     /// The channel's audible frequency, shifted by `degree` scale degrees.
@@ -195,6 +257,12 @@ impl Default for Song {
                 held: 0,
                 strikes: [0; KEYS],
                 effects: Effects::default(),
+            },
+            sequence: Sequence {
+                on: false,
+                repeat: true,
+                count: 0,
+                parts: [Part { channels: 0, repeats: 1 }; MAX_PARTS],
             },
         };
         let patterns: [&[(usize, i32)]; 2] = [
@@ -243,8 +311,9 @@ struct Voice {
     volume: f32,
     /// The envelope is still rising to its peak.
     attacking: bool,
-    /// The step this voice is playing, counted since playing started, if its note is held.
-    step: Option<usize>,
+    /// The step this voice is playing, if its note is held: counted since playing started, and
+    /// its place in the pattern.
+    step: Option<(usize, usize)>,
     filter: [f32; 2],
     string: PluckedString,
     /// Remaining pitch drop of a drum hit, from 1 down to 0.
@@ -378,6 +447,16 @@ pub struct Engine {
     key_notes: [KeyNote; KEYS],
     /// Steps since playing started. Each channel finds its place in its own pattern from it.
     position: f64,
+    /// The part of the sequence being played, and the step it started on. Patterns count from
+    /// there.
+    part: usize,
+    part_start: usize,
+    /// The sequence has been played to its end and doesn't start over.
+    finished: bool,
+    /// The channels of the current part, as in `Part::channels`, and its length in steps.
+    /// Without a sequence: all channels, without end.
+    part_channels: u16,
+    part_steps: usize,
     master: f32,
     vibrato: f32,
 }
@@ -412,6 +491,11 @@ impl Engine {
             key_chain: EffectChain::new(sample_rate),
             key_notes: [KeyNote::default(); KEYS],
             position: 0.0,
+            part: 0,
+            part_start: 0,
+            finished: false,
+            part_channels: u16::MAX,
+            part_steps: usize::MAX,
             master: song.master,
             vibrato: 0.0,
         };
@@ -419,6 +503,7 @@ impl Engine {
             engine.strike(key);
         }
         engine.apply_song(None);
+        engine.load_part();
         engine
     }
 
@@ -428,6 +513,12 @@ impl Engine {
         }
         if song.playing && !self.song.playing {
             self.position = 0.0;
+            (self.part, self.part_start, self.finished) = (0, 0, false);
+        } else if song.sequence.is_active()
+            && (!self.song.sequence.is_active() || self.part >= song.sequence.count)
+        {
+            // Turned on while playing, or the current part was removed: start with the first.
+            (self.part, self.part_start, self.finished) = (0, self.step().0, false);
         }
         // Removing a channel moves the ones after it; their voices and effects move along.
         for (ch, channel) in song.channels.iter().enumerate() {
@@ -452,6 +543,31 @@ impl Engine {
             }
         }
         self.apply_song(Some(&before));
+        self.load_part();
+    }
+
+    /// Looks up what the current part of the sequence plays, and for how long.
+    fn load_part(&mut self) {
+        let sequence = &self.song.sequence;
+        (self.part_channels, self.part_steps) = if self.finished {
+            (0, usize::MAX)
+        } else if sequence.is_active() {
+            let part = &sequence.parts[self.part];
+            (part.channels, self.song.repeat_steps(part) * part.repeats as usize)
+        } else {
+            (u16::MAX, usize::MAX)
+        };
+    }
+
+    /// Moves on to the next part of the sequence, which starts on `step`.
+    fn next_part(&mut self, step: usize) {
+        self.part += 1;
+        if self.part >= self.song.sequence.count {
+            self.part = 0;
+            self.finished = !self.song.sequence.repeat;
+        }
+        self.part_start = step;
+        self.load_part();
     }
 
     fn strike(&mut self, key: usize) {
@@ -502,9 +618,20 @@ impl Engine {
         }
     }
 
-    /// Steps since playing started; `step % length` is the place in a channel's pattern.
+    /// Steps since playing, or the current part of the sequence, started; `step % length` is the
+    /// place in a channel's pattern.
     pub fn current_step(&self) -> usize {
-        self.step().0
+        self.step().0 - self.part_start
+    }
+
+    /// The part of the sequence that is being played.
+    pub fn current_part(&self) -> usize {
+        self.part
+    }
+
+    /// True once a sequence that doesn't start over has played its last part.
+    pub fn is_finished(&self) -> bool {
+        self.finished
     }
 
     /// True once every note, echo and reverb has completely faded out.
@@ -515,6 +642,9 @@ impl Engine {
 
     pub fn next_sample(&mut self) -> f32 {
         let (step, progress) = self.step();
+        if self.song.playing && step - self.part_start >= self.part_steps {
+            self.next_part(step);
+        }
         self.common.vibrato = (self.vibrato * TAU).sin();
         self.vibrato = (self.vibrato + VIBRATO_HZ / self.common.sample_rate).fract();
 
@@ -524,22 +654,25 @@ impl Engine {
         for (ch, voice) in self.voices.iter_mut().enumerate() {
             let c = &self.song.channels[ch];
             let s = &c.sound;
-            let place = step % c.length;
+            let place = (step - self.part_start) % c.length;
             let gate = self.song.playing
                 && self.audible[ch]
+                && self.part_channels & (1 << c.id) != 0
                 && (c.hold || (c.steps[place].on && (progress < s.length || c.joined(place))));
             let note = gate.then(|| {
                 let new_note = match voice.step {
                     None => true,
-                    Some(old) => {
-                        let held = c.hold || (c.joined(old % c.length) && step == old + 1);
+                    Some((old, was)) => {
+                        // The next part of a sequence may start the pattern over.
+                        let follows = step == old + 1 && place == (was + 1) % c.length;
+                        let held = c.hold || (c.joined(was) && follows);
                         // A held sound that dies away is struck again at the start of the pattern.
-                        old != step && (!held || (place == 0 && s.fades_out()))
+                        (old, was) != (step, place) && (!held || (place == 0 && s.fades_out()))
                     }
                 };
                 (self.freqs[ch][place], new_note)
             });
-            voice.step = gate.then_some(step);
+            voice.step = gate.then_some((step, place));
             let chain = &mut self.chains[ch];
             let sample = if voice.is_idle(note) {
                 if chain.is_silent() {
@@ -870,6 +1003,91 @@ mod tests {
             let peak = step[10..5990].iter().fold(0f32, |m, s| m.max(s.abs()));
             assert_eq!(peak > 0.05, i % 3 == 0, "step {i}: {peak}");
         }
+    }
+
+    /// Channel 1 plays 440 Hz on the first of 4 steps, channel 2 on the first of 2.
+    fn two_patterns() -> Song {
+        let mut song = one_channel(plain(Waveform::Saw), 440.0);
+        song.bpm = 120.0; // one step = 6000 samples
+        for (ch, length) in [(0, 4), (1, 2)] {
+            let id = song.channels[ch].id;
+            song.channels[ch] = Channel { id, length, hold: false, ..song.channels[0] };
+            song.channels[ch].steps =
+                std::array::from_fn(|i| Step { on: i == 0, degree: 0, join: false });
+        }
+        song.sequence.on = true;
+        song
+    }
+
+    /// The steps on which something is heard.
+    fn hits(out: &[f32]) -> Vec<usize> {
+        let peak = |s: &[f32]| s[10..5990].iter().fold(0f32, |m, s| m.max(s.abs()));
+        let steps = out.chunks(6000).enumerate();
+        steps.filter(|(_, step)| peak(step) > 0.05).map(|(i, _)| i).collect()
+    }
+
+    #[test]
+    fn a_sequence_plays_its_parts_in_turn() {
+        let mut song = two_patterns();
+        assert_eq!(hits(&render(song, 1.0)), [0, 2, 4, 6], "without parts, all play together");
+        song.sequence.add(Part { channels: 0b10, repeats: 3 }); // steps 0-5
+        song.sequence.add(Part { channels: 0, repeats: 1 }); // a pause of a bar: 6-21
+        song.sequence.add(Part { channels: 0b01, repeats: 2 }); // 22-29
+        assert_eq!(song.sequence_steps(), 30);
+        // Each part starts at the beginning of its pattern, although 22 is no multiple of 4.
+        let once = [0, 2, 4, 22, 26];
+        let again = once.map(|step| step + 30);
+        assert_eq!(hits(&render(song, 7.5)), [once, again].concat());
+        song.sequence.repeat = false;
+        assert_eq!(hits(&render(song, 7.5)), once);
+        song.sequence.on = false;
+        assert_eq!(hits(&render(song, 1.0)), [0, 2, 4, 6]);
+    }
+
+    #[test]
+    fn a_sequence_can_be_changed_while_it_plays() {
+        let mut song = two_patterns();
+        song.sequence.repeat = false;
+        song.sequence.add(Part { channels: 0b10, repeats: 50 });
+        song.sequence.add(Part { channels: 0b01, repeats: 1 });
+        let mut engine = Engine::new(SR, song);
+        let run = |engine: &mut Engine, steps: usize| {
+            (0..steps * 6000).for_each(|_| {
+                engine.next_sample();
+            });
+        };
+        run(&mut engine, 5);
+        assert_eq!(engine.current_part(), 0);
+        song.sequence.parts[0].repeats = 3;
+        engine.set_song(song);
+        run(&mut engine, 2);
+        assert_eq!((engine.current_part(), engine.current_step()), (1, 1));
+        song.sequence.remove(1);
+        engine.set_song(song);
+        assert_eq!((engine.current_part(), engine.current_step()), (0, 0));
+        run(&mut engine, 8);
+        assert!(engine.is_finished());
+        song.playing = false;
+        engine.set_song(song);
+        song.playing = true;
+        engine.set_song(song);
+        assert!(!engine.is_finished(), "Play starts it again");
+
+        song.sequence.parts[0].channels = 0b11;
+        song.remove_channel(0);
+        assert_eq!(song.sequence.parts[0].channels, 0b10, "a removed channel leaves its parts");
+    }
+
+    #[test]
+    fn a_held_tone_goes_on_from_part_to_part() {
+        let mut song = one_channel(plain(Waveform::Sine), 440.0);
+        song.sequence.on = true;
+        song.sequence.add(Part { channels: 1, repeats: 1 });
+        song.bpm = 200.0;
+        assert_eq!(render(song, 3.0), {
+            song.sequence.on = false;
+            render(song, 3.0)
+        });
     }
 
     #[test]

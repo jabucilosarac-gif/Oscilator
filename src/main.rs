@@ -12,12 +12,14 @@ use audio::Shared;
 use effects::{DELAY_TIMES, Drive, Effects};
 use eframe::egui::style::ScrollStyle;
 use eframe::egui::{self, Color32, Popup, PopupCloseBehavior, RichText, SetOpenCommand, Slider};
-use engine::{KEYS, MAX_CHANNELS, MAX_FREQ, MAX_STEPS, MIN_FREQ, STEPS, Song};
+use engine::{
+    KEYS, MAX_CHANNELS, MAX_FREQ, MAX_PARTS, MAX_STEPS, MIN_FREQ, Part, STEPS, Song,
+};
 use music::{NOTE_NAMES, SCALES, euclid, freq_to_midi, midi_to_freq, next_random, note_name};
-use record::{Recorder, Take, Tap};
+use record::{Recorder, Take};
 use sound::{PRESETS, Sound, Waveform, preset_name};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,6 +36,7 @@ const COLORS: [Color32; 8] = [
 
 const KEYBOARD_COLOR: Color32 = Color32::from_rgb(120, 180, 255);
 const EFFECTS_COLOR: Color32 = Color32::from_rgb(240, 170, 70);
+const SEQUENCER_COLOR: Color32 = Color32::from_rgb(130, 210, 150);
 
 /// Keys that turn the first channels on and off.
 const NUMBERS: [egui::Key; 9] = {
@@ -170,6 +173,7 @@ struct App {
     show_effects: bool,
     /// Whose effects the window shows: a channel, by its id, or `None` for the keyboard.
     effects_for: Option<usize>,
+    show_sequencer: bool,
     /// A channel was just added, so scroll to it.
     channel_added: bool,
     /// How wide a step is drawn, so that a bar fits the window.
@@ -192,12 +196,7 @@ impl App {
         let seed = std::time::UNIX_EPOCH.elapsed().map_or(1, |d| d.subsec_nanos());
         App {
             song,
-            shared: Arc::new(Shared {
-                song: Mutex::new(song),
-                step: AtomicUsize::new(0),
-                tap: Arc::new(Tap::new()),
-                error: Mutex::new(None),
-            }),
+            shared: Arc::new(Shared::new(song)),
             stream: None,
             taps: Vec::new(),
             drag: 0.0,
@@ -206,6 +205,7 @@ impl App {
             playing: Playing::default(),
             show_effects: false,
             effects_for: Some(song.channels[0].id),
+            show_sequencer: false,
             channel_added: false,
             step_width: 36.0,
             steps_scroll: 0.0,
@@ -371,6 +371,10 @@ impl App {
             });
             ui.separator();
             ui.horizontal(|ui| {
+                if self.song.sequence.is_active() {
+                    ui.label(format!("The whole sequence, {}", self.sequence_time()));
+                    return;
+                }
                 ui.label("Bars");
                 ui.add(egui::DragValue::new(&mut self.export_bars).range(1..=64).speed(0.1));
             });
@@ -388,16 +392,7 @@ impl App {
     fn transport(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            let (label, color) = if self.song.playing {
-                ("⏹ Stop", Color32::from_rgb(170, 60, 60))
-            } else {
-                ("▶ Play", Color32::from_rgb(45, 125, 75))
-            };
-            let text = RichText::new(label).size(18.0).color(Color32::WHITE);
-            let play = egui::Button::new(text).fill(color).min_size(egui::vec2(110.0, 34.0));
-            if ui.add(play).on_hover_text("Key: Space").clicked() {
-                self.song.playing = !self.song.playing;
-            }
+            play_button(ui, &mut self.song.playing).on_hover_text("Key: Space");
             ui.separator();
             ui.label("Tempo");
             ui.add(Slider::new(&mut self.song.bpm, 40.0..=220.0).integer().suffix(" BPM"));
@@ -433,9 +428,11 @@ impl App {
             ui.separator();
             self.export_menu(ui, frame);
             self.recording(ui, frame);
-            // The Effects button sits at the far right, the message about saving left of it.
+            // The buttons of the other windows sit at the far right, the message about saving
+            // left of them.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.effects_button(ui);
+                self.sequencer_button(ui);
                 let message = |ui: &mut egui::Ui, text: &str, color| {
                     ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
                 };
@@ -763,8 +760,10 @@ impl App {
 
     fn row_of_steps(&mut self, ui: &mut egui::Ui, ch: usize) {
         let length = self.song.channels[ch].length;
-        let playing = self.song.playing.then(|| self.shared.step.load(Ordering::Relaxed));
-        let playhead = playing.map(|step| step % length);
+        let part = self.current_part().map(|part| self.song.sequence.parts[part]);
+        let waiting = part.is_some_and(|part| !part.has(self.song.channels[ch].id));
+        let playing = self.song.playing && !waiting;
+        let playhead = playing.then(|| self.shared.step.load(Ordering::Relaxed) % length);
         let audible = self.song.audible(ch);
         let color = self.color(ch);
         ui.spacing_mut().item_spacing.x = GAP;
@@ -863,38 +862,152 @@ impl App {
         let channels = &self.song.channels[..self.song.count];
         let any = channels.iter().map(|c| &c.effects).chain([&self.song.keyboard.effects]);
         let on = any.filter(|effects| effects.count_on() > 0).count() > 0;
-        let color = if on { Color32::BLACK } else { Color32::WHITE };
-        let text = RichText::new("Effects").size(18.0).color(color);
-        let mut button = egui::Button::new(text).min_size(egui::vec2(120.0, 30.0));
-        if on {
-            button = button.fill(EFFECTS_COLOR);
-        }
         let hover = "Distortion, wah, chorus, delay and reverb, for each channel and the keyboard";
-        if ui.add(button).on_hover_text(hover).clicked() {
-            self.show_effects = !self.show_effects;
+        let button = window_button(ui, "Effects", on.then_some(EFFECTS_COLOR));
+        self.show_effects ^= button.on_hover_text(hover).clicked();
+    }
+
+    fn sequencer_button(&mut self, ui: &mut egui::Ui) {
+        let on = self.song.sequence.is_active();
+        let button = window_button(ui, "Sequencer", on.then_some(SEQUENCER_COLOR));
+        let hover = "Play channels one after another, each part as many times as you like";
+        self.show_sequencer ^= button.on_hover_text(hover).clicked();
+    }
+
+    /// The part of the sequence that is playing now, if any.
+    fn current_part(&self) -> Option<usize> {
+        let part = self.shared.part.load(Ordering::Relaxed);
+        let sequence = &self.song.sequence;
+        (self.song.playing && sequence.is_active() && part < sequence.count).then_some(part)
+    }
+
+    /// How long the sequence takes, as minutes and seconds.
+    fn sequence_time(&self) -> String {
+        let seconds = (self.song.sequence_steps() as f32 * 15.0 / self.song.bpm).round() as u32;
+        format!("{}:{:02}", seconds / 60, seconds % 60)
+    }
+
+    /// The sequencer in a window of its own.
+    fn sequencer_window(&mut self, ctx: &egui::Context) {
+        if self.show_sequencer {
+            let size = [720.0, 460.0];
+            let open = own_window(ctx, "Oscilator sequencer", size, |ui| self.sequencer(ui));
+            self.show_sequencer = open;
         }
+    }
+
+    fn sequencer(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            play_button(ui, &mut self.song.playing);
+            ui.separator();
+            let time = self.sequence_time();
+            let sequence = &mut self.song.sequence;
+            ui.checkbox(&mut sequence.on, "Use the sequence")
+                .on_hover_text("When off, all channels play together");
+            ui.checkbox(&mut sequence.repeat, "Start over at the end");
+            if sequence.count > 0 {
+                ui.separator();
+                ui.label(format!("Total {time}"));
+            }
+        });
+        ui.weak(
+            "Parts play from top to bottom. Click the channels that play in each part; \
+             several can play together.",
+        );
+        ui.separator();
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            let count = self.song.sequence.count;
+            let mut removed = None;
+            let mut swapped = None;
+            for i in 0..count {
+                ui.push_id(i, |ui| self.part(ui, i, &mut removed, &mut swapped));
+            }
+            if let Some(i) = swapped {
+                self.song.sequence.parts.swap(i, i + 1);
+            }
+            if let Some(i) = removed {
+                self.song.sequence.remove(i);
+            }
+            let add = ui
+                .add_enabled(count < MAX_PARTS, egui::Button::new("+ Add part"))
+                .on_disabled_hover_text(format!("{MAX_PARTS} parts is the most"));
+            if add.clicked() {
+                // Each new part starts with the next channel, so that it isn't silent.
+                let id = self.song.channels[count % self.song.count].id;
+                self.song.sequence.add(Part { channels: 1 << id, repeats: 1 });
+                self.song.sequence.on |= count == 0;
+            }
+        });
+    }
+
+    /// One part of the sequence. `swapped` is the first of two parts to trade places.
+    fn part(
+        &mut self,
+        ui: &mut egui::Ui,
+        i: usize,
+        removed: &mut Option<usize>,
+        swapped: &mut Option<usize>,
+    ) {
+        let playing = self.current_part() == Some(i);
+        let count = self.song.sequence.count;
+        let steps = self.song.repeat_steps(&self.song.sequence.parts[i]);
+        let mut group = egui::Frame::group(ui.style());
+        if playing {
+            group = group.fill(SEQUENCER_COLOR.gamma_multiply(0.15));
+        }
+        group.show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.strong(format!("Part {}", i + 1));
+                ui.separator();
+                let part = &mut self.song.sequence.parts[i];
+                ui.label("Repeats");
+                ui.add(egui::DragValue::new(&mut part.repeats).range(1..=64).speed(0.1))
+                    .on_hover_text("How many times this part plays before the next one");
+                ui.weak(format!("× {steps} steps"));
+                if playing {
+                    let step = self.shared.step.load(Ordering::Relaxed);
+                    let now = (step / steps + 1).min(part.repeats as usize);
+                    let text = format!("Playing {now} of {}", part.repeats);
+                    ui.colored_label(SEQUENCER_COLOR, text);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Remove").clicked() {
+                        *removed = Some(i);
+                    }
+                    let down = ui.add_enabled(i + 1 < count, egui::Button::new("⬇"));
+                    if down.on_hover_text("Play later").clicked() {
+                        *swapped = Some(i);
+                    }
+                    let up = ui.add_enabled(i > 0, egui::Button::new("⬆"));
+                    if up.on_hover_text("Play earlier").clicked() {
+                        *swapped = Some(i - 1);
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui| {
+                for ch in 0..self.song.count {
+                    let c = &self.song.channels[ch];
+                    let off = if c.on { "" } else { " (off)" };
+                    let text = format!("{} {}{off}", ch + 1, preset_name(&c.sound));
+                    let picked = self.song.sequence.parts[i].has(c.id);
+                    if choice(ui, text, self.color(ch), picked).clicked() {
+                        self.song.sequence.parts[i].channels ^= 1 << c.id;
+                    }
+                }
+                if self.song.sequence.parts[i].channels == 0 {
+                    ui.weak("a pause");
+                }
+            });
+        });
     }
 
     /// The effects in a window of their own.
     fn effects_window(&mut self, ctx: &egui::Context) {
-        if !self.show_effects {
-            return;
+        if self.show_effects {
+            let size = [960.0, 330.0];
+            self.show_effects = own_window(ctx, "Oscilator effects", size, |ui| self.effects(ui));
         }
-        let window = egui::ViewportBuilder::default()
-            .with_title("Oscilator effects")
-            .with_inner_size([960.0, 330.0])
-            .with_min_inner_size([420.0, 250.0]);
-        let id = egui::ViewportId::from_hash_of("effects");
-        ctx.show_viewport_immediate(id, window, |ui, class| {
-            if ui.input(|input| input.viewport().close_requested()) {
-                self.show_effects = false;
-            }
-            if class == egui::ViewportClass::EmbeddedWindow {
-                self.effects(ui); // where there are no separate windows, as in the tests
-            } else {
-                egui::CentralPanel::default().show(ui, |ui| self.effects(ui));
-            }
-        });
     }
 
     fn effects(&mut self, ui: &mut egui::Ui) {
@@ -923,12 +1036,7 @@ impl App {
             ui.label("Effects for");
             for (text, color, pick) in choices {
                 let picked = self.effects_for == pick;
-                let text = RichText::new(text).color(if picked { Color32::BLACK } else { color });
-                let mut button = egui::Button::new(text);
-                if picked {
-                    button = button.fill(color);
-                }
-                if ui.add(button).clicked() {
+                if choice(ui, text, color, picked).clicked() {
                     self.effects_for = pick;
                 }
             }
@@ -1139,6 +1247,62 @@ impl App {
             });
         });
     }
+}
+
+/// Shows a separate window. Returns false when it is being closed.
+fn own_window(
+    ctx: &egui::Context,
+    title: &str,
+    size: [f32; 2],
+    mut add: impl FnMut(&mut egui::Ui),
+) -> bool {
+    let window = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_min_inner_size([420.0, 250.0]);
+    let mut open = true;
+    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of(title), window, |ui, class| {
+        open &= !ui.input(|input| input.viewport().close_requested());
+        if class == egui::ViewportClass::EmbeddedWindow {
+            add(ui); // where there are no separate windows, as in the tests
+        } else {
+            egui::CentralPanel::default().show(ui, |ui| add(ui));
+        }
+    });
+    open
+}
+
+/// A big button that opens a window; `lit` is its color while something in there is on.
+fn window_button(ui: &mut egui::Ui, text: &str, lit: Option<Color32>) -> egui::Response {
+    let color = if lit.is_some() { Color32::BLACK } else { Color32::WHITE };
+    let text = RichText::new(text).size(18.0).color(color);
+    let mut button = egui::Button::new(text).min_size(egui::vec2(120.0, 30.0));
+    if let Some(fill) = lit {
+        button = button.fill(fill);
+    }
+    ui.add(button)
+}
+
+fn play_button(ui: &mut egui::Ui, playing: &mut bool) -> egui::Response {
+    let (label, color) = if *playing {
+        ("⏹ Stop", Color32::from_rgb(170, 60, 60))
+    } else {
+        ("▶ Play", Color32::from_rgb(45, 125, 75))
+    };
+    let text = RichText::new(label).size(18.0).color(Color32::WHITE);
+    let button = ui.add(egui::Button::new(text).fill(color).min_size(egui::vec2(110.0, 34.0)));
+    *playing ^= button.clicked();
+    button
+}
+
+/// A button in a channel's color, filled when picked.
+fn choice(ui: &mut egui::Ui, text: String, color: Color32, picked: bool) -> egui::Response {
+    let text = RichText::new(text).color(if picked { Color32::BLACK } else { color });
+    let mut button = egui::Button::new(text);
+    if picked {
+        button = button.fill(color);
+    }
+    ui.add(button)
 }
 
 /// Instrument list and waveform buttons.
@@ -1356,6 +1520,9 @@ fn row_width(length: usize, step: f32) -> f32 {
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        if self.shared.finished.load(Ordering::Relaxed) {
+            self.song.playing = false; // the sequence has reached its end
+        }
         self.shortcuts(ui);
         egui::Panel::top("transport").show(ui, |ui| self.transport(ui, frame));
         egui::Panel::bottom("keyboard").show(ui, |ui| self.keyboard(ui));
@@ -1394,6 +1561,7 @@ impl eframe::App for App {
         });
 
         self.effects_window(&ui.ctx().clone());
+        self.sequencer_window(&ui.ctx().clone());
         *self.shared.song.lock().unwrap() = self.song;
         // While playing, repaint for the playhead; otherwise now and then, for device errors.
         let refresh = match (self.song.playing, &self.recorder) {
@@ -1776,6 +1944,49 @@ mod tests {
         gui.app.remove_channel(0);
         gui.settle();
         assert!(gui.shows("1 Guitar (1)") && gui.app.song.channels[0].effects.delay.on);
+    }
+
+    #[test]
+    fn a_sequence_is_put_together_in_its_window() {
+        let mut gui = Gui::new();
+        assert!(!gui.shows("+ Add part"), "the window opens only when asked for");
+        gui.click("Sequencer");
+        assert!(!gui.app.song.sequence.is_active(), "opening it changes nothing yet");
+        gui.click("+ Add part");
+        gui.click("+ Add part");
+        let parts = |gui: &Gui| {
+            let sequence = gui.app.song.sequence;
+            sequence.parts[..sequence.count].iter().map(|p| p.channels).collect::<Vec<_>>()
+        };
+        assert!(gui.app.song.sequence.is_active());
+        assert_eq!(parts(&gui), [0b01, 0b10]);
+        gui.click("2 Guitar"); // in the first part
+        assert_eq!(parts(&gui), [0b11, 0b10]);
+        gui.click("⬇");
+        assert_eq!(parts(&gui), [0b10, 0b11]);
+        gui.app.song.sequence.parts[1].repeats = 3;
+
+        gui.app.song.playing = true;
+        gui.app.shared.part.store(1, Ordering::Relaxed);
+        gui.app.shared.step.store(20, Ordering::Relaxed);
+        gui.settle();
+        assert!(gui.shows("Playing 2 of 3"));
+        gui.app.shared.finished.store(true, Ordering::Relaxed);
+        gui.settle();
+        assert!(!gui.app.song.playing, "stops at the end");
+
+        gui.click("Remove");
+        assert_eq!(parts(&gui), [0b11]);
+        gui.click("1 Bass guitar");
+        gui.click("2 Guitar");
+        assert!(gui.shows("a pause"));
+        gui.app.show_sequencer = false;
+        gui.settle();
+        assert!(!gui.shows("a pause") && gui.app.song.sequence.is_active(), "goes on");
+        gui.app.show_sequencer = true;
+        gui.settle();
+        gui.click("Use the sequence");
+        assert!(!gui.app.song.sequence.is_active());
     }
 
     #[test]

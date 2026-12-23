@@ -1,6 +1,6 @@
 # Oscilator
 
-A small live music tool in Rust: up to 16 oscillator channels, each with its own 16-step rhythm,
+A small live music tool in Rust: up to 16 oscillator channels, each with its own rhythm of 1 to 64 steps,
 mixed together and editable while they play, plus a piano keyboard to play along.
 
 The original request: an audio oscillator in Rust with sine, square, saw and triangle waveforms,
@@ -9,6 +9,21 @@ in time, a simple GUI, and live changes during playback.
 
 This file is the project's memory. Claude Code loads it automatically, so work can continue on
 another computer. **Update it whenever a feature, decision or known issue changes.**
+
+## Where we left off
+
+Read this first when continuing on another computer, and keep it current at the end of each session.
+Last updated 2026-12-23.
+
+- **Released:** v0.6.0 (pattern lengths, scroll bar below the notes).
+- **On `master`, not released yet:** the optional sequencer. All tests pass and clippy is clean.
+  Releasing it as v0.7.0 was offered; the user asked only to push. See "Publishing a new version".
+- **Waiting for the user:** how the sequencer sounds, above all the change from one part to the
+  next, and changing repeats while it plays.
+- **Nothing is half done.** New requests come from the user; see also "Ideas for next".
+
+To continue: `git clone https://github.com/jabucilosarac-gif/Oscilator.git`, or `git pull` in an
+existing copy, before changing anything. Start Claude Code in that folder.
 
 ## Working agreements
 
@@ -50,7 +65,7 @@ Deleting old releases was considered at v0.5.0 and dropped; all releases stay.
 | File | Responsibility |
 |---|---|
 | `src/main.rs` | GUI (egui/eframe), keyboard shortcuts, export menu, GUI tests |
-| `src/engine.rs` | `Song` (all settings) and `Engine` (turns a song into samples) |
+| `src/engine.rs` | `Song` (all settings, with the `Sequence`) and `Engine` (turns a song into samples) |
 | `src/sound.rs` | Waveforms, `Sound` settings, instrument `PRESETS`, plucked string |
 | `src/effects.rs` | `Effects` settings and `EffectChain`: distortion, wah, chorus, delay, reverb |
 | `src/music.rs` | Notes, scales, evenly spread rhythms, random numbers |
@@ -99,6 +114,10 @@ Common changes:
 - Rhythm presets (repeated every bar), evenly spread hits, swing, tap tempo, random melody.
 - Held tones: "Join same notes", "Join with next note" on a step, or "Continuous tone".
 - WAV export (48 kHz, 16-bit, mono) of the selected channels, 1-64 bars, last notes ring out.
+  While a sequence is in use, it exports the whole sequence once instead of a number of bars.
+- Optional sequencer in a window of its own ("Sequencer", left of "Effects"): up to 32 parts played
+  in turn, each with any channels and 1-64 repeats. Parts can be moved and removed; none picked is
+  a pause. It starts over at the end or stops. "Use the sequence" turns it off.
 - Effects for each channel and for the keyboard, in a window of their own (the big "Effects"
   button at the top right): Distortion (Overdrive, Crunch, Fuzz, Bitcrusher), Wah (Auto or
   Touch), Chorus, Delay (in steps, so it follows the tempo) and Reverb (Freeverb-style).
@@ -144,8 +163,17 @@ Common changes:
 - **Delay and reverb tails ring out when turned off;** only new sound stops going in. They stop
   working once input and output have been silent longer than their longest loop. A WAV export
   rings out for at most 10 seconds and then fades, because strong echoes last half a minute.
-- **The effects window is a separate native window** (an egui "immediate viewport"). In the tests,
-  which have no windows, egui draws it inside the main one instead, over the Effects button.
+- **The sequencer is optional** (the user's wish): closed at the start, and without parts everything
+  plays as before. The first part added turns it on. Closing the window doesn't turn it off, so its
+  button stays lit while the sequence is in use.
+- **A part refers to live channels, by `Channel::id`,** not to copies of them, so edits are heard in
+  every part. Removing a channel takes it out of all parts, because its id is used again.
+- **One repeat of a part is its longest pattern** (a bar if it has only continuous tones or nothing).
+  Patterns start over with each part, but not with each repeat, so shorter ones still drift.
+- **The engine moves from part to part itself** (`Engine::next_part`), so the timing is exact. It
+  can't stop playback, which the GUI owns: it falls silent and sets `Shared.finished`.
+- **The effects and sequencer windows are separate native windows** (`own_window`, an egui "immediate
+  viewport"). In the tests, which have no windows, egui draws them inside the main one instead.
 - **GUI tests run without a window** (see `Gui` in `main.rs`) and find things by visible text.
   Sending clicks to the real window was unreliable, because the user's mouse interferes.
 
@@ -162,8 +190,9 @@ Common changes:
   one, if that has a note. "Separate" undoes it.
 - A recording is kept in memory (about 6 MB a minute) and is lost if the app closes before saving.
 - Songs cannot be saved or loaded; everything is lost when the app closes.
-- Closing the effects window (its X, or the Effects button again) has no automatic test, and
-  neither does how it looks as a separate window.
+- A sequence is exported only if it takes at most an hour.
+- Closing the effects or sequencer window (its X, or its button again) has no automatic test, and
+  neither does how they look as separate windows.
 - The file name window has no automatic test. Opening and cancelling it was checked by hand
   (2026-12-21); saving through it was not.
 
@@ -203,9 +232,11 @@ On 2026-12-22:
 On 2026-12-23:
 
 12. **Scroll bar below the notes** (release v0.6.0) and a third review: changing a selection
-    now reaches past step 16
-    (it silently skipped the rest), slow scrolling isn't lost, the outline of a selected first step
-    isn't cut off, and the `'` piano key no longer says "Quote". New README screenshot.
+    now reaches past step 16 (it silently skipped the rest), slow scrolling isn't lost, the outline
+    of a selected first step isn't cut off, and the `'` piano key no longer says "Quote".
+    New README screenshot.
+13. **Optional sequencer:** parts with their own channels and number of repeats, in a window of
+    their own. Not released yet.
 
 ## Ideas for next
 

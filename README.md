@@ -17,6 +17,8 @@ instrument, play together, and you can change everything while they do.
 - **Any pattern length:** each channel repeats its own number of steps, from 1 to 64; channels
   of different lengths drift against each other and meet again. Long patterns scroll sideways,
   all channels together, with a scroll bar below the notes
+- **Optional sequencer:** play channels one after another, each part with its own number of
+  repeats
 - **Held notes:** join neighbouring notes into one long tone
 - **Effects for each channel and the keyboard:** distortion (overdrive, crunch, fuzz,
   bitcrusher), wah, chorus, delay in time with the tempo, and reverb
@@ -70,6 +72,18 @@ at the top, then turn effects on with their buttons. Each channel has its own se
 goes through them from left to right: distortion, wah, chorus, delay and reverb. When you turn off
 the delay or reverb, their echoes ring out instead of stopping at once. Effects are included in
 recordings and exports.
+
+## Sequencer
+
+The sequencer is optional: until you use it, all channels play together. Click **Sequencer** at the
+top right, then **+ Add part** for each part of your song. In every part, click the channels that
+play in it and set how many times it repeats; one repeat is as long as the longest pattern in the
+part. A part without channels is a pause.
+
+Parts play from top to bottom, then start over, or stop if you untick **Start over at the end**.
+They use the channels as they are, so any change to a channel is heard in all of its parts. Untick
+**Use the sequence** to hear all channels together again. While the sequence is in use, WAV export
+writes all of it, once.
 
 ## Recording
 

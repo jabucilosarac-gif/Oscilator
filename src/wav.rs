@@ -7,6 +7,16 @@ const SAMPLE_RATE: u32 = 48000;
 /// Strong echoes can go on for half a minute, so the end rings out for at most this long.
 const RING_OUT_SECONDS: u32 = 10;
 
+/// A long sequence could otherwise fill the memory.
+const LONGEST_SECONDS: f64 = 3600.0;
+
+/// How long `bars` bars take, or the whole sequence played once, if it is on.
+fn seconds(song: &Song, bars: u32) -> f64 {
+    let sequence = song.sequence.is_active();
+    let steps = if sequence { song.sequence_steps() } else { bars as usize * STEPS };
+    steps as f64 * 60.0 / (song.bpm as f64 * 4.0)
+}
+
 /// Exports only the channels marked in `channels`, whether or not they are on in the song.
 /// The keyboard is left out: it is only played live.
 pub fn export(
@@ -19,15 +29,19 @@ pub fn export(
         channel.on = channels[ch] && ch < song.count;
         channel.solo = false;
     }
+    if seconds(&song, bars) > LONGEST_SECONDS {
+        return Err(std::io::Error::other("the sequence is longer than an hour"));
+    }
     std::fs::write(path, encode(&render(song, bars), SAMPLE_RATE))
 }
 
-/// Renders `bars` bars from the start, then lets the last notes and echoes ring out.
+/// Renders `bars` bars, or the sequence, from the start, then lets the last notes and echoes
+/// ring out.
 fn render(mut song: Song, bars: u32) -> Vec<i16> {
     song.playing = true;
     song.keyboard.held = 0;
-    let step_seconds = 60.0 / (song.bpm as f64 * 4.0);
-    let length = (bars as f64 * STEPS as f64 * step_seconds * SAMPLE_RATE as f64).round() as usize;
+    song.sequence.repeat = false;
+    let length = (seconds(&song, bars) * SAMPLE_RATE as f64).round() as usize;
     let mut engine = Engine::new(SAMPLE_RATE as f32, song);
     let mut samples: Vec<i16> = (0..length).map(|_| to_i16(engine.next_sample())).collect();
     song.playing = false;
@@ -74,6 +88,7 @@ pub fn encode(samples: &[i16], sample_rate: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::Part;
 
     #[test]
     fn export_has_requested_bars_and_fades_to_silence() {
@@ -98,6 +113,18 @@ mod tests {
         let most = (2 + RING_OUT_SECONDS) as usize * 48000;
         assert_eq!(samples.len(), most);
         assert_eq!(*samples.last().unwrap(), 0, "fades out");
+    }
+
+    #[test]
+    fn a_sequence_is_exported_whole() {
+        let mut song = Song { bpm: 120.0, ..Song::default() };
+        song.sequence.on = true;
+        song.sequence.add(Part { channels: 0b01, repeats: 2 });
+        song.sequence.add(Part { channels: 0b10, repeats: 1 });
+        let length = render(song, 1).len(); // 3 bars of 2 s, whatever the number of bars
+        assert!((6 * 48000..11 * 48000).contains(&length), "{length}");
+        song.sequence.parts[0].repeats = 5000;
+        assert!(export(Path::new("unused.wav"), song, [true; MAX_CHANNELS], 1).is_err());
     }
 
     #[test]
