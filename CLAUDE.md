@@ -15,9 +15,7 @@ another computer. **Update it whenever a feature, decision or known issue change
 Read this first when continuing on another computer, and keep it current at the end of each session.
 Last updated 2026-12-23.
 
-- **Released:** v0.6.0 (pattern lengths, scroll bar below the notes).
-- **On `master`, not released yet:** the optional sequencer. All tests pass and clippy is clean.
-  Releasing it as v0.7.0 was offered; the user asked only to push. See "Publishing a new version".
+- **Released:** v0.7.0 (the optional sequencer). Nothing on `master` is waiting for a release.
 - **Waiting for the user:** how the sequencer sounds, above all the change from one part to the
   next, and changing repeats while it plays.
 - **Nothing is half done.** New requests come from the user; see also "Ideas for next".
@@ -235,8 +233,8 @@ On 2026-12-23:
     now reaches past step 16 (it silently skipped the rest), slow scrolling isn't lost, the outline
     of a selected first step isn't cut off, and the `'` piano key no longer says "Quote".
     New README screenshot.
-13. **Optional sequencer:** parts with their own channels and number of repeats, in a window of
-    their own. Not released yet.
+13. **Optional sequencer** (release v0.7.0): parts with their own channels and number of repeats, in a
+    window of their own.
 
 ## Ideas for next
 
