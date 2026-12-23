@@ -197,11 +197,13 @@ On 2026-12-22:
    Long lines shortened.
 10. **Effects** (release v0.5.0): distortion, wah, chorus, delay and reverb for each channel and
     the keyboard, in a window of their own.
-11. **Pattern length for each channel:** 1 to 64 steps, in one row that scrolls sideways.
+11. **Pattern length for each channel** (release v0.6.0): 1 to 64 steps, in one row that
+    scrolls sideways.
 
 On 2026-12-23:
 
-12. **Scroll bar below the notes,** and a third review: changing a selection now reaches past step 16
+12. **Scroll bar below the notes** (release v0.6.0) and a third review: changing a selection
+    now reaches past step 16
     (it silently skipped the rest), slow scrolling isn't lost, the outline of a selected first step
     isn't cut off, and the `'` piano key no longer says "Quote". New README screenshot.
 
