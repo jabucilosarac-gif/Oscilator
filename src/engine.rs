@@ -611,11 +611,13 @@ impl Engine {
         let local = (self.position - pair * 2.0) as f32;
         let split = 1.0 + self.song.swing;
         let first = pair as usize * 2;
-        if local < split {
+        let (step, progress) = if local < split {
             (first, local / split)
         } else {
             (first + 1, (local - split) / (2.0 - split))
-        }
+        };
+        // More swing can move us back into the step before, but never out of the current part.
+        if step < self.part_start { (self.part_start, 0.0) } else { (step, progress) }
     }
 
     /// Steps since playing, or the current part of the sequence, started; `step % length` is the
@@ -1187,6 +1189,28 @@ mod tests {
         }
         assert!(engine.is_silent());
         assert_eq!(engine.next_sample(), 0.0);
+    }
+
+    #[test]
+    fn more_swing_does_not_leave_the_current_part() {
+        let mut song = Song { bpm: 120.0, playing: true, ..Song::default() };
+        song.channels[0].length = 5; // so that the second part starts on an odd step
+        song.sequence.on = true;
+        song.sequence.add(Part { channels: 0b01, repeats: 1 });
+        song.sequence.add(Part { channels: 0b10, repeats: 1 });
+        let mut engine = Engine::new(SR, song);
+        while engine.position < 5.2 {
+            engine.next_sample();
+        }
+        assert_eq!((engine.current_part(), engine.current_step()), (1, 0));
+        song.swing = 0.5;
+        engine.set_song(song);
+        let start = engine.voices[1].step;
+        while engine.position < 5.9 {
+            engine.next_sample();
+            assert_eq!((engine.current_part(), engine.current_step()), (1, 0));
+            assert!(engine.voices[1].step == start, "the first note is not struck again");
+        }
     }
 
     #[test]

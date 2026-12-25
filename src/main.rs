@@ -806,8 +806,11 @@ impl App {
                 let moved = (self.drag / 10.0).trunc();
                 self.drag -= moved * 10.0;
                 for target in self.targets(ch, single) {
-                    let degree = &mut self.song.channels[ch].steps[target].degree;
-                    *degree = (*degree + moved as i32).clamp(-MAX_DEGREE, MAX_DEGREE);
+                    let step = &mut self.song.channels[ch].steps[target];
+                    // Selected steps without a note stay as they are.
+                    if step.on {
+                        step.degree = (step.degree + moved as i32).clamp(-MAX_DEGREE, MAX_DEGREE);
+                    }
                 }
             }
             let mut edit = None;
@@ -1737,6 +1740,31 @@ mod tests {
         assert!(gui.app.song.channels[0].steps[6..=10].iter().all(|s| !s.on));
         gui.click("Deselect");
         assert_eq!(gui.app.selection.count(0), 0);
+    }
+
+    #[test]
+    fn dragging_a_selection_moves_only_its_notes() {
+        const PRIMARY: PointerButton = PointerButton::Primary;
+        let modifiers = egui::Modifiers::NONE;
+        let mut gui = Gui::new();
+        // The bass has notes on steps 7 (D2), 9 and 12 (E2). Without 9, those between are empty.
+        let (from, to) = (gui.find("D2"), gui.find("E2"));
+        gui.click_with(from, PRIMARY, egui::Modifiers::COMMAND);
+        gui.click_with(to, PRIMARY, egui::Modifiers::SHIFT);
+        gui.app.song.channels[0].steps[8].on = false;
+        let before = gui.app.song.channels[0].steps;
+        gui.frame(vec![Event::PointerMoved(from)]);
+        let button =
+            |pos, pressed| Event::PointerButton { pos, button: PRIMARY, pressed, modifiers };
+        gui.frame(vec![button(from, true)]);
+        let up = from - egui::vec2(0.0, 25.0);
+        gui.frame(vec![Event::PointerMoved(up)]);
+        gui.frame(vec![button(up, false)]);
+        let after = gui.app.song.channels[0].steps;
+        let moved = after[6].degree - before[6].degree;
+        assert!(moved > 0);
+        assert_eq!(after[11].degree - before[11].degree, moved);
+        assert!(after[7..11] == before[7..11], "empty steps don't change");
     }
 
     #[test]

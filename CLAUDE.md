@@ -13,9 +13,10 @@ another computer. **Update it whenever a feature, decision or known issue change
 ## Where we left off
 
 Read this first when continuing on another computer, and keep it current at the end of each session.
-Last updated 2026-12-23.
+Last updated 2026-12-25.
 
-- **Released:** v0.7.0 (the optional sequencer). Nothing on `master` is waiting for a release.
+- **Released:** v0.7.0 (the optional sequencer). The four fixes of 2026-12-25 (see History) are
+  not released yet.
 - **Waiting for the user:** how the sequencer sounds, above all the change from one part to the
   next, and changing repeats while it plays.
 - **Nothing is half done.** New requests come from the user; see also "Ideas for next".
@@ -106,7 +107,8 @@ Common changes:
 - Base note by slider, +/- buttons or list. "Stay in key" snaps to one of 7 scales in any key.
 - Steps: click an empty one to add a note, click a note for the tone list, drag to change pitch,
   right-click to remove. Ctrl+click, Shift+click or "Select all" selects several in one channel;
-  picking a tone, dragging, joining or removing then applies to all of them. Esc deselects.
+  picking a tone, dragging, joining or removing then applies to all of them (dragging moves only
+  the steps that have a note). Esc deselects.
 - Each channel has its own pattern length, "Steps", 1 to 64 (16 to begin with), in one row.
   A bar fits the window; longer patterns scroll sideways (scroll bar below, or Shift+mouse wheel).
 - Rhythm presets (repeated every bar), evenly spread hits, swing, tap tempo, random melody.
@@ -170,6 +172,10 @@ Common changes:
   Patterns start over with each part, but not with each repeat, so shorter ones still drift.
 - **The engine moves from part to part itself** (`Engine::next_part`), so the timing is exact. It
   can't stop playback, which the GUI owns: it falls silent and sets `Shared.finished`.
+- **More swing never moves playback out of the current part** (`Engine::step`). It can lead
+  back into the step before, which belongs to the previous part if this one starts on an odd step.
+- **The delay forgets its stored sound once its echoes are over,** so that a longer time set later
+  doesn't reach back to it.
 - **The effects and sequencer windows are separate native windows** (`own_window`, an egui "immediate
   viewport"). In the tests, which have no windows, egui draws them inside the main one instead.
 - **GUI tests run without a window** (see `Gui` in `main.rs`) and find things by visible text.
@@ -235,6 +241,12 @@ On 2026-12-23:
     New README screenshot.
 13. **Optional sequencer** (release v0.7.0): parts with their own channels and number of repeats, in a
     window of their own.
+
+On 2026-12-25:
+
+14. **Fixes from an outside review** (not released yet): raising swing during a sequence could
+    crash the sound or skip a part; a longer delay could bring back old sound; dragging a selection
+    changed its empty steps unseen; a recording too long for a WAV file (4 GB) now gives an error.
 
 ## Ideas for next
 

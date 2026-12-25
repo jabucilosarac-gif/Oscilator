@@ -109,7 +109,7 @@ pub struct Take {
 
 impl Take {
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
-        std::fs::write(path, wav::encode(&self.samples, self.sample_rate))?;
+        std::fs::write(path, wav::encode(&self.samples, self.sample_rate)?)?;
         self.saved.store(true, Ordering::Relaxed);
         Ok(())
     }

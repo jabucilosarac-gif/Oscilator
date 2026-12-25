@@ -454,7 +454,12 @@ impl EffectChain {
         let longest = (self.delay.len() - 4) as f32;
         let target = (d.steps as f32 * step_seconds * self.sample_rate).clamp(1.0, longest);
         if self.delay_tail.is_over(self.delay_time + 0.01 * self.sample_rate) {
-            // Nothing is echoing, so the time can jump.
+            // Nothing is echoing, so the time can jump. Sound from before the silence is still
+            // stored, and a longer time would reach back to it. Cleared once per silence.
+            if self.delay_tail.quiet != u32::MAX {
+                self.delay.clear();
+                self.delay_tail = Tail::new();
+            }
             self.delay_time = target;
             if input == 0.0 || x == 0.0 {
                 return x;
@@ -621,6 +626,26 @@ mod tests {
             let mut chain = EffectChain::new(SR);
             let out = run(&mut chain, &fx, &burst(1.0));
             assert!(peak(&out[6000..]) < 1e-6, "delay {delay}");
+        }
+    }
+
+    #[test]
+    fn a_longer_delay_does_not_bring_back_old_sound() {
+        for off_between in [false, true] {
+            let mut fx = Effects::default();
+            (fx.delay.on, fx.delay.steps, fx.delay.feedback) = (true, 1, 0.0);
+            let mut chain = EffectChain::new(SR);
+            run(&mut chain, &fx, &burst(1.0));
+            assert!(chain.is_silent());
+            if off_between {
+                fx.delay.on = false;
+                run(&mut chain, &fx, &vec![0.0; 24000]);
+                assert!(chain.bypassed);
+                fx.delay.on = true;
+            }
+            fx.delay.steps = 8;
+            let out = run(&mut chain, &fx, &vec![1e-4; 96000]);
+            assert!(peak(&out) < 1e-3, "off between {off_between}: {}", peak(&out));
         }
     }
 

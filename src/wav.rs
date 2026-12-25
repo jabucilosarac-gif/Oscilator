@@ -32,7 +32,7 @@ pub fn export(
     if seconds(&song, bars) > LONGEST_SECONDS {
         return Err(std::io::Error::other("the sequence is longer than an hour"));
     }
-    std::fs::write(path, encode(&render(song, bars), SAMPLE_RATE))
+    std::fs::write(path, encode(&render(song, bars), SAMPLE_RATE)?)
 }
 
 /// Renders `bars` bars, or the sequence, from the start, then lets the last notes and echoes
@@ -64,8 +64,18 @@ pub fn to_i16(sample: f32) -> i16 {
     (sample.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
 }
 
-pub fn encode(samples: &[i16], sample_rate: u32) -> Vec<u8> {
-    let data_len = samples.len() as u32 * 2;
+/// The size of the sound in bytes. A WAV file stores its size, with the rest of the header, in
+/// 32 bits, which is enough for about 12 hours at 48 kHz.
+fn data_len(samples: usize) -> std::io::Result<u32> {
+    let bytes = samples as u64 * 2;
+    if bytes + 36 > u32::MAX as u64 {
+        return Err(std::io::Error::other("too long for a WAV file (the limit is 4 GB)"));
+    }
+    Ok(bytes as u32)
+}
+
+pub fn encode(samples: &[i16], sample_rate: u32) -> std::io::Result<Vec<u8>> {
+    let data_len = data_len(samples.len())?;
     let mut out = Vec::with_capacity(44 + data_len as usize);
     out.extend(b"RIFF");
     out.extend((36 + data_len).to_le_bytes());
@@ -82,7 +92,7 @@ pub fn encode(samples: &[i16], sample_rate: u32) -> Vec<u8> {
     for s in samples {
         out.extend(s.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -129,7 +139,7 @@ mod tests {
 
     #[test]
     fn header_matches_data() {
-        let wav = encode(&[0.0, 1.0, -1.0].map(to_i16), 44100);
+        let wav = encode(&[0.0, 1.0, -1.0].map(to_i16), 44100).unwrap();
         assert_eq!(wav.len(), 50);
         assert_eq!(&wav[..4], b"RIFF");
         assert_eq!(wav[4..8], 42u32.to_le_bytes());
@@ -137,6 +147,13 @@ mod tests {
         assert_eq!(wav[40..44], 6u32.to_le_bytes());
         assert_eq!(wav[46..48], 32767i16.to_le_bytes());
         assert_eq!(wav[48..50], (-32767i16).to_le_bytes());
+    }
+
+    #[test]
+    fn a_file_over_4_gb_is_refused() {
+        let most = (u32::MAX as usize - 36) / 2;
+        assert_eq!(data_len(most).unwrap(), u32::MAX - 37);
+        assert!(data_len(most + 1).is_err());
     }
 
     #[test]
@@ -159,7 +176,7 @@ mod tests {
         song.channels[0].on = false;
         song.channels[1].on = false;
         song.keyboard.held = 0;
-        let expected = encode(&render(song, 1), SAMPLE_RATE);
+        let expected = encode(&render(song, 1), SAMPLE_RATE).unwrap();
         let nothing = save(song, &[]);
         std::fs::remove_file(&path).unwrap();
         assert!(trumpet == expected);
