@@ -15,10 +15,10 @@ another computer. **Update it whenever a feature, decision or known issue change
 Read this first when continuing on another computer, and keep it current at the end of each session.
 Last updated 2026-12-25.
 
-- **Released:** v0.7.0 (the optional sequencer). The four fixes of 2026-12-25 (see History) are
-  not released yet.
+- **Released:** v0.7.1 (four fixes, see History). Nothing on `master` is waiting for a release.
 - **Waiting for the user:** how the sequencer sounds, above all the change from one part to the
-  next, and changing repeats while it plays.
+  next, and changing repeats while it plays. Also moving swing during a sequence and changing the
+  delay time while notes play, both fixed in v0.7.1.
 - **Nothing is half done.** New requests come from the user; see also "Ideas for next".
 
 To continue: `git clone https://github.com/jabucilosarac-gif/Oscilator.git`, or `git pull` in an
@@ -244,7 +244,7 @@ On 2026-12-23:
 
 On 2026-12-25:
 
-14. **Fixes from an outside review** (not released yet): raising swing during a sequence could
+14. **Fixes from an outside review** (release v0.7.1): raising swing during a sequence could
     crash the sound or skip a part; a longer delay could bring back old sound; dragging a selection
     changed its empty steps unseen; a recording too long for a WAV file (4 GB) now gives an error.
 
